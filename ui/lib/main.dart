@@ -631,12 +631,14 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
 
   List<SiteUsage> sitesForRow(AppUsage r, String browserId) {
     final dev = singleDeviceOf(r);
-    return (dev != null ? sitesByBrowserByDev[dev]?[browserId] : sitesByBrowser[browserId]) ?? const <SiteUsage>[];
+    if (dev != null) return sitesByBrowserByDev[dev]?[browserId] ?? const <SiteUsage>[];
+    return sitesByBrowser[browserId] ?? const <SiteUsage>[];
   }
 
   List<SitePageUsage> pagesForDomain(AppUsage r, String browserId, String domain) {
     final dev = singleDeviceOf(r);
-    return (dev != null ? pagesByBrowserByDev[dev]?[browserId]?[domain] : pagesByBrowser[browserId]?[domain]) ?? const <SitePageUsage>[];
+    if (dev != null) return pagesByBrowserByDev[dev]?[browserId]?[domain] ?? const <SitePageUsage>[];
+    return pagesByBrowser[browserId]?[domain] ?? const <SitePageUsage>[];
   }
 
   List<MapEntry<String, String>> urlParamsOf(String rawUrl) {
@@ -3329,12 +3331,14 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
                   children: [
                     Row(mainAxisSize: MainAxisSize.min, children: [
                       Flexible(child: !Platform.isAndroid && useButtons ? selectableDialog(titleWidget) : titleWidget),
-                      if (!Platform.isAndroid && remoteDeviceBadge(r) case final b?) b,
+                      if (!Platform.isAndroid)
+                        if (remoteDeviceBadge(r) case final b?) b,
                     ]),
-                    if (Platform.isAndroid && remoteDeviceBadge(r, inlineLabel: true) case final b?) ...[
-                      const SizedBox(height: 2),
-                      b,
-                    ],
+                    if (Platform.isAndroid)
+                      if (remoteDeviceBadge(r, inlineLabel: true) case final b?) ...[
+                        const SizedBox(height: 2),
+                        b,
+                      ],
                   ],
                 ),
               ),
