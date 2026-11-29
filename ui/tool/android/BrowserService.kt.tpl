@@ -395,10 +395,10 @@ class BrowserService : AccessibilityService() {
       ls.startsWith("http://") -> 7
       else -> 0
     }
-    s = if (pos > 0) {
+    if (pos > 0) {
       val sl = s.indexOf('/', pos)
       val qm = s.indexOf('?', pos)
-      when {
+      s = when {
         sl >= 0 && (qm < 0 || sl < qm) -> s.substring(sl)
         qm >= 0 -> "/" + s.substring(qm)
         else -> "/"
