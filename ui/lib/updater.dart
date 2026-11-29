@@ -47,9 +47,10 @@ const _buildVersion = String.fromEnvironment('WOLIUM_VERSION');
 String installedVersion() {
   if (!Platform.isWindows) return _buildVersion;
   try {
-    return File('${installDir()}${Platform.pathSeparator}version.txt').readAsStringSync().trim();
+    final v = File('${installDir()}${Platform.pathSeparator}version.txt').readAsStringSync().trim();
+    return v.isNotEmpty ? v : _buildVersion;
   } catch (_) {
-    return '';
+    return _buildVersion;
   }
 }
 
@@ -67,6 +68,8 @@ int compareVersions(String a, String b) {
 
 Future<String> _get(HttpClient client, Uri uri) async {
   final req = await client.getUrl(uri);
+  req.followRedirects = true;
+  req.maxRedirects = 8;
   req.headers.set('User-Agent', 'Wolium');
   req.headers.set('Accept', 'application/vnd.github+json');
   final res = await req.close();
@@ -112,7 +115,9 @@ Future<UpdateInfo?> checkUpdate() async {
     _status(current, '', 'installed version unknown');
     return null;
   }
-  final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+  final client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 8)
+    ..idleTimeout = const Duration(seconds: 30);
   var latest = '';
   try {
     latest = (await _get(client, Uri.parse('https://github.com/$repository/releases/latest/download/version.txt'))).trim();
@@ -168,11 +173,15 @@ Future<bool> downloadAndInstall(UpdateInfo info, void Function(double) progress)
       return false;
     }
   }
-  final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+  final client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 15)
+    ..idleTimeout = const Duration(seconds: 90);
   final tempDir = Platform.isAndroid ? (await getTemporaryDirectory()).path : Directory.systemTemp.path;
   final target = File('$tempDir${Platform.pathSeparator}${Platform.isWindows ? 'WoliumSetup_update.exe' : 'Wolium_update_${updateAsset()}'}');
   try {
     final req = await client.getUrl(Uri.parse(info.url));
+    req.followRedirects = true;
+    req.maxRedirects = 8;
     req.headers.set('User-Agent', 'Wolium');
     final res = await req.close();
     if (res.statusCode != 200) {

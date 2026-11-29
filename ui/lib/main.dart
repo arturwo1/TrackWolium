@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -219,7 +220,7 @@ class Shell extends StatefulWidget {
   State<Shell> createState() => _ShellState();
 }
 
-class _ShellState extends State<Shell> with WidgetsBindingObserver {
+class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProviderStateMixin {
   final usage = Usage();
   Timer? timer;
   int tab = 0;
@@ -229,7 +230,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   TimeOfDay fromTime = const TimeOfDay(hour: 0, minute: 0);
   TimeOfDay toTime = const TimeOfDay(hour: 23, minute: 59);
   String preset = 'day';
-  String? hoverApp;
+  final ValueNotifier<String?> _hoverRowKey = ValueNotifier<String?>(null);
   bool showTime = true;
   String? menuApp;
   List<AppUsage> rows = [];
@@ -254,6 +255,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   String? sortKey;
   bool sortAsc = false;
   Map<String, ResAgg> resMap = {};
+  Map<String, Map<String, ResAgg>> resMapByDev = {};
   List<ResPoint> resPts = [];
   List<SysPoint> sysPts = [];
   List<StatPoint> statPts = [];
@@ -261,22 +263,34 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   String? catFilter;
   List<Contrib> previous = [];
   Map<String, int> afkMs = {};
+  Map<String, Map<String, int>> afkMsByDev = {};
   Set<String> rowApps = {};
   bool dirty = false;
   final ScrollController tableHScroll = ScrollController();
-  final ScrollController vScroll = ScrollController();
+  late final ScrollController vScroll = _SmoothScrollController(this);
   final GlobalKey chartKey = GlobalKey();
   final FocusNode shellFocus = FocusNode();
   Offset? autoScrollOrigin;
   Offset? autoScrollCursor;
   Timer? autoScrollTimer;
   bool autoScrollMoved = false;
+  final ValueNotifier<MouseCursor> _autoScrollCursor = ValueNotifier<MouseCursor>(SystemMouseCursors.allScroll);
+  final ValueNotifier<double> _tabDragDx = ValueNotifier<double>(0.0);
+  late final AnimationController _tabSlideCtl = AnimationController(vsync: this, duration: const Duration(milliseconds: 220));
+  double _tabSlideFrom = 0.0;
+  double _tabViewportW = 360.0;
   Set<String> selectedDevices = {'local'};
   List<DeviceInfo> peerDevices = [];
   Map<String, List<SiteUsage>> sitesByBrowser = {};
+  Map<String, Map<String, List<SiteUsage>>> sitesByBrowserByDev = {};
+  Map<String, Map<String, List<SitePageUsage>>> pagesByBrowser = {};
+  Map<String, Map<String, Map<String, List<SitePageUsage>>>> pagesByBrowserByDev = {};
   List<SiteContrib> siteContribs = [];
   final Set<String> expandedBrowsers = {};
+  final Set<String> expandedDomains = {};
+  final Set<String> expandedPages = {};
   ActivityStats activityStats = const ActivityStats();
+  Map<String, ActivityStats> activityStatsByDev = {};
   List<GlobalDeviceStats> globalStats = const [];
   int dataTab = 0;
   String _lastDbSig = '';
@@ -300,20 +314,25 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       globalStats.any((g) => g.batteryPct >= 0 || g.batteryDrainTenths > 0) ||
       statPts.any((p) => p.kind == 'battery') ||
       activityStats.batteryTenths.isNotEmpty ||
+      resSel.contains('battery') ||
+      resSel.contains('appbattery') ||
       (Platform.isAndroid && includesLocal) ||
       peerDevices.any((d) => selectedDevices.contains(d.id) && d.platform.toLowerCase() == 'android');
 
   Set<String> availableResourceIds() {
     final out = <String>{
       if (!Platform.isAndroid) ...MetricPrefs.enabled.value,
+      for (final id in allMetricIds)
+        if (resSel.contains(id)) id,
+      if (resSel.contains('battery')) 'battery',
     };
-    if (resMap.values.any((a) => a.cpuMs > 0)) out.add('cpu');
-    if (resMap.values.any((a) => a.ramN > 0)) out.add('ram');
-    if (resMap.values.any((a) => a.peakKb > 0)) out.add('peak');
-    if (resMap.values.any((a) => a.ior > 0)) out.add('ior');
-    if (resMap.values.any((a) => a.iow > 0)) out.add('iow');
-    if (sysPts.any((p) => p.kind == 'ram')) out.add('sysram');
-    if (sysPts.any((p) => p.kind.startsWith('disk:'))) out.add('sysdisk');
+    if (resMap.values.any((a) => a.cpuMs > 0) || resPts.any((p) => p.cpuMs > 0)) out.add('cpu');
+    if (resMap.values.any((a) => a.ramN > 0) || resPts.any((p) => p.ramKb > 0)) out.add('ram');
+    if (resMap.values.any((a) => a.peakKb > 0) || resPts.any((p) => p.peakKb > 0)) out.add('peak');
+    if (resMap.values.any((a) => a.ior > 0) || resPts.any((p) => p.ior > 0)) out.add('ior');
+    if (resMap.values.any((a) => a.iow > 0) || resPts.any((p) => p.iow > 0)) out.add('iow');
+    if (sysPts.any((p) => p.kind == 'ram') || globalStats.any((g) => g.ramTotalKb > 0)) out.add('sysram');
+    if (sysPts.any((p) => p.kind.startsWith('disk:')) || globalStats.any((g) => g.disks.isNotEmpty)) out.add('sysdisk');
     if (sysPts.any((p) => p.kind == 'battery') || globalStats.any((g) => g.batteryPct >= 0) || (Platform.isAndroid && includesLocal)) {
       out.add('battery');
     }
@@ -414,7 +433,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     presenceRows = includesLocal ? usage.presence(from, w0, w1) : [];
     final en = MetricPrefs.enabled.value;
     final wantProc = !isLocalOnly || (!Platform.isAndroid && en.any(procMetricIds.contains));
-    final wantSys = !isLocalOnly || (!Platform.isAndroid && en.any(sysMetricIds.contains)) || resSel.contains('battery') || Platform.isAndroid;
+    final wantSys = !isLocalOnly || (!Platform.isAndroid && en.any(sysMetricIds.contains)) || resSel.contains('sysram') || resSel.contains('sysdisk') || resSel.contains('battery') || Platform.isAndroid;
     resPts = wantProc ? usage.resPoints(from, w0, w1, bin, devices: selectedDevices, startEpoch: sEp, endEpoch: eEp) : [];
     sysPts = wantSys ? usage.sysPoints(from, w0, w1, devices: selectedDevices, startEpoch: sEp, endEpoch: eEp) : [];
     statPts = resSel.any(statMetricIds.contains) ? usage.statPoints(from, w0, w1, bin, devices: selectedDevices, startEpoch: sEp, endEpoch: eEp) : [];
@@ -591,14 +610,89 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
           });
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
-      onSecondaryTapUp: (d) => columnMenu(d.globalPosition),
+      onSecondaryTapUp: (d) => columnsPopover(at: d.globalPosition),
       child: out,
     );
   }
 
+  String rowKey(AppUsage r) => ViewPrefs.mergeDevices || r.devices.length != 1 ? r.app : '${r.devices.first}\u0000${r.app}';
+
+  String? singleDeviceOf(AppUsage r) => ViewPrefs.mergeDevices || r.devices.length != 1 ? null : r.devices.first;
+
+  ActivityStats statsOfRow(AppUsage r) {
+    final dev = singleDeviceOf(r);
+    return dev != null ? (activityStatsByDev[dev] ?? activityStats) : activityStats;
+  }
+
+  ResAgg? resOfRow(AppUsage r) {
+    final dev = singleDeviceOf(r);
+    return dev != null ? (resMapByDev[dev]?[r.app] ?? resMap[r.app]) : resMap[r.app];
+  }
+
+  List<SiteUsage> sitesForRow(AppUsage r, String browserId) {
+    final dev = singleDeviceOf(r);
+    return (dev != null ? sitesByBrowserByDev[dev]?[browserId] : sitesByBrowser[browserId]) ?? const <SiteUsage>[];
+  }
+
+  List<SitePageUsage> pagesForDomain(AppUsage r, String browserId, String domain) {
+    final dev = singleDeviceOf(r);
+    return (dev != null ? pagesByBrowserByDev[dev]?[browserId]?[domain] : pagesByBrowser[browserId]?[domain]) ?? const <SitePageUsage>[];
+  }
+
+  List<MapEntry<String, String>> urlParamsOf(String rawUrl) {
+    final u = rawUrl.trim();
+    if (u.isEmpty || !u.contains('?')) return const [];
+    final uri = Uri.tryParse(u.contains('://') ? u : 'https://x/${u.startsWith('/') ? u.substring(1) : u}');
+    if (uri == null || uri.queryParametersAll.isEmpty) return const [];
+    final out = <MapEntry<String, String>>[];
+    uri.queryParametersAll.forEach((k, vals) {
+      for (final v in vals) {
+        out.add(MapEntry(k, v));
+      }
+    });
+    return out;
+  }
+
+  bool hasColData(String id) {
+    if (rows.isEmpty || sortKey == id) return true;
+    switch (id) {
+      case 'category':
+      case 'now':
+      case 'total':
+      case 'focused':
+        return true;
+      case 'realcol':
+        return rows.any((r) => realMs(r) > 0);
+      case 'open':
+        return rows.any((r) => r.ms[1] > 0);
+      case 'minimized':
+        return rows.any((r) => r.ms[2] > 0);
+      case 'background':
+        return rows.any((r) => r.ms[3] > 0);
+      case 'opens':
+        return rows.any((r) => (statsOfRow(r).opens[r.app] ?? 0) > 0);
+      case 'notifs':
+        return rows.any((r) => (statsOfRow(r).notifs[r.app] ?? 0) > 0);
+      case 'appbattery':
+        return rows.any((r) => (statsOfRow(r).batteryTenths[r.app] ?? 0) > 0);
+      case 'cpu':
+        return rows.any((r) => (resOfRow(r)?.cpuMs ?? 0) > 0);
+      case 'ram':
+        return rows.any((r) => (resOfRow(r)?.ramN ?? 0) > 0);
+      case 'peak':
+        return rows.any((r) => (resOfRow(r)?.peakKb ?? 0) > 0);
+      case 'ior':
+        return rows.any((r) => (resOfRow(r)?.ior ?? 0) > 0);
+      case 'iow':
+        return rows.any((r) => (resOfRow(r)?.iow ?? 0) > 0);
+      default:
+        return true;
+    }
+  }
+
   List<String> columnChoices() {
     final availRes = availableResourceIds();
-    return [
+    final raw = [
       if (Categories.list.value.isNotEmpty) 'category',
       if (liveMode) 'now',
       if (showMultiState) ...['focused', if ((!Platform.isAndroid && !MetricPrefs.has('notime')) || !isLocalOnly) 'realcol', 'open', 'minimized', 'background'],
@@ -608,11 +702,16 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       if (availableBattery()) 'appbattery',
       if (showMultiState) ...procMetricIds.where(availRes.contains),
     ];
+    return [for (final c in raw) if (hasColData(c)) c];
   }
 
   List<String> activeColumns() => ColumnPrefs.sorted([for (final c in columnChoices()) if (ColumnPrefs.shown(c)) c]);
 
-  int realMs(AppUsage r) => math.max(0, r.ms[0] - (afkMs[r.app] ?? 0));
+  int realMs(AppUsage r) {
+    final dev = singleDeviceOf(r);
+    final afk = dev != null ? (afkMsByDev[dev]?[r.app] ?? 0) : (afkMs[r.app] ?? 0);
+    return math.max(0, r.ms[0] - afk);
+  }
 
   String columnLabel(String id) => (id == 'appbattery' || id == 'battery' || procMetricIds.contains(id)) ? metricName(id) : tr(id);
 
@@ -631,34 +730,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(rSm), side: const BorderSide(color: cBorder)),
         items: items,
       );
-
-  Future<void> columnMenu(Offset at) async {
-    await darkMenu<void>(at, [
-      PopupMenuItem<void>(
-        enabled: false,
-        padding: EdgeInsets.zero,
-        child: StatefulBuilder(
-          builder: (ctx, set) {
-            final ids = columnChoices();
-            return ConstrainedBox(
-              constraints: const BoxConstraints(minWidth: 210, maxWidth: 320, maxHeight: 420),
-              child: SingleChildScrollView(
-                child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  popHeader(tr('colMenu')),
-                  for (final id in ids)
-                    popRow(columnLabel(id), ColumnPrefs.shown(id), () {
-                      ColumnPrefs.set(id, !ColumnPrefs.shown(id));
-                      set(() {});
-                    }),
-                  const SizedBox(height: 6),
-                ]),
-              ),
-            );
-          },
-        ),
-      ),
-    ]);
-  }
 
   void toast(String text) {
     if (!mounted) return;
@@ -765,10 +836,10 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
         PopupMenuItem<String>(value: 'copy', child: item(Icons.copy, tr('siteCopyUrl'))),
       ]);
     } else {
-      action = await showModalBottomSheet<String>(
+      action = await showDragSheet<String>(
         context: context,
         backgroundColor: cPanel,
-        builder: (c) => SafeArea(
+        builder: (c) => SingleChildScrollView(
           child: Column(mainAxisSize: MainAxisSize.min, children: [
             selectableDialog(
               ListTile(
@@ -856,16 +927,14 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
         PopupMenuItem<String>(value: '+', child: Text(tr('catNew'), style: const TextStyle(color: cPrimary))),
       ]);
     } else {
-      v = await showModalBottomSheet<String>(
+      v = await showDragSheet<String>(
         context: context,
         backgroundColor: cPanel,
-        builder: (c) => SafeArea(
-          child: ListView(shrinkWrap: true, children: [
-            for (final cat in cats) ListTile(leading: cat.iconWidget(24), title: Text(cat.name), trailing: cur?.id == cat.id ? const Icon(Icons.check) : null, onTap: () => Navigator.pop(c, cat.id)),
-            if (cur != null) ListTile(leading: const Icon(Icons.label_off_outlined), title: Text(tr('catRemove')), onTap: () => Navigator.pop(c, '-')),
-            ListTile(leading: const Icon(Icons.add), title: Text(tr('catNew')), onTap: () => Navigator.pop(c, '+')),
-          ]),
-        ),
+        builder: (c) => ListView(shrinkWrap: true, children: [
+          for (final cat in cats) ListTile(leading: cat.iconWidget(24), title: Text(cat.name), trailing: cur?.id == cat.id ? const Icon(Icons.check) : null, onTap: () => Navigator.pop(c, cat.id)),
+          if (cur != null) ListTile(leading: const Icon(Icons.label_off_outlined), title: Text(tr('catRemove')), onTap: () => Navigator.pop(c, '-')),
+          ListTile(leading: const Icon(Icons.add), title: Text(tr('catNew')), onTap: () => Navigator.pop(c, '+')),
+        ]),
       );
     }
     if (v == null || !mounted) return;
@@ -880,10 +949,10 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     buzz(1);
     final bridge = collector?.bridge;
     if (bridge == null) return;
-    final v = await showModalBottomSheet<String>(
+    final v = await showDragSheet<String>(
       context: context,
       backgroundColor: cPanel,
-      builder: (c) => SafeArea(
+      builder: (c) => SingleChildScrollView(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           ListTile(leading: AppIcon(title: r.title, path: r.path, size: 28), title: Text(r.title, style: const TextStyle(fontWeight: FontWeight.w800)), subtitle: Text(r.app, style: const TextStyle(color: cMuted, fontSize: 12))),
           const Divider(height: 1),
@@ -916,7 +985,8 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   }
 
   String cellText(String id, AppUsage r) {
-    final a = resMap[r.app];
+    final a = resOfRow(r);
+    final st = statsOfRow(r);
     switch (id) {
       case 'focused':
         return r.ms[0] == 0 ? '-' : formatMs(r.ms[0]);
@@ -933,13 +1003,13 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       case 'total':
         return formatMs(r.total);
       case 'opens':
-        final n = activityStats.opens[r.app] ?? 0;
+        final n = st.opens[r.app] ?? 0;
         return n == 0 ? '-' : '$n';
       case 'notifs':
-        final n = activityStats.notifs[r.app] ?? 0;
+        final n = st.notifs[r.app] ?? 0;
         return n == 0 ? '-' : '$n';
       case 'appbattery':
-        final bt = activityStats.batteryTenths[r.app] ?? 0;
+        final bt = st.batteryTenths[r.app] ?? 0;
         return bt == 0 ? '-' : '${(bt / 10).toStringAsFixed(1)}%';
       case 'cpu':
         return a == null || a.cpuMs == 0 ? '-' : formatCpuMs(a.cpuMs);
@@ -977,6 +1047,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     MetricPrefs.load();
     ColumnPrefs.load();
     ViewPrefs.load();
+    DeviceIconPrefs.load();
     Categories.load();
     LimitPrefs.load();
     loadHaptics();
@@ -984,6 +1055,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     MetricPrefs.enabled.addListener(onMetricsChanged);
     ColumnPrefs.hidden.addListener(onColumnsChanged);
     ViewPrefs.rev.addListener(onViewChanged);
+    DeviceIconPrefs.rev.addListener(onColumnsChanged);
     Categories.list.addListener(onViewChanged);
     P2pSync.instance.version.addListener(onViewChanged);
     refresh();
@@ -998,7 +1070,12 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (!Platform.isAndroid) return;
+    if (!Platform.isAndroid) {
+      if (state == AppLifecycleState.detached) {
+        unawaited(P2pSync.instance.stop());
+      }
+      return;
+    }
     if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
       P2pSync.instance.suspendForBackground();
     } else if (state == AppLifecycleState.resumed) {
@@ -1012,15 +1089,21 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     autoScrollTimer?.cancel();
+    if (!Platform.isAndroid) unawaited(P2pSync.instance.stop());
     Hidden.apps.removeListener(onHiddenChanged);
     MetricPrefs.enabled.removeListener(onMetricsChanged);
     ColumnPrefs.hidden.removeListener(onColumnsChanged);
     ViewPrefs.rev.removeListener(onViewChanged);
+    DeviceIconPrefs.rev.removeListener(onColumnsChanged);
     Categories.list.removeListener(onViewChanged);
     P2pSync.instance.version.removeListener(onViewChanged);
     tableHScroll.dispose();
     vScroll.dispose();
     shellFocus.dispose();
+    _autoScrollCursor.dispose();
+    _tabDragDx.dispose();
+    _tabSlideCtl.dispose();
+    _hoverRowKey.dispose();
     _dragWidths.dispose();
     timer?.cancel();
     usage.close();
@@ -1133,7 +1216,10 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
 
   String keyOf(DateTime d) => '${d.year}-${two(d.month)}-${two(d.day)}';
 
-  String shown(DateTime d) => '${two(d.day)}.${two(d.month)}.${d.year}';
+  String shown(DateTime d) {
+    final y = d.year < 0 ? '-${(-d.year).toString().padLeft(4, '0')}' : d.year.toString().padLeft(4, '0');
+    return '${two(d.day)}.${two(d.month)}.$y';
+  }
 
   void applyPreset(String p) {
     final today = dateOnly(DateTime.now());
@@ -1183,7 +1269,21 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       return;
     }
 
-    final src = l ?? usage.range(fk, tk, devices: selectedDevices, startEpoch: sEp, endEpoch: eEp);
+    final splitRows = !ViewPrefs.mergeDevices && !isLocalOnly && l == null;
+    final List<AppUsage> src;
+    if (l != null) {
+      src = l;
+    } else if (!splitRows) {
+      src = usage.range(fk, tk, devices: selectedDevices, startEpoch: sEp, endEpoch: eEp);
+    } else {
+      final raw = [for (final d in usage.rangeByDevice(fk, tk, devices: selectedDevices, startEpoch: sEp, endEpoch: eEp)) if (d.usage.total > 0) d.usage];
+      if (raw.any((a) => a.visible > 0)) raw.removeWhere((a) => a.visible == 0);
+      raw.sort((a, b) {
+        final c = b.visible.compareTo(a.visible);
+        return c != 0 ? c : b.total.compareTo(a.total);
+      });
+      src = raw;
+    }
     if (changed || dirty || dbModified || l != null) {
       final paths = {for (final r in src) if (r.visible > 0 || Platform.isAndroid || !isLocalOnly) r.app: r.path};
       final titles = {for (final r in src) r.app: r.title};
@@ -1218,10 +1318,30 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
         days = usage.days();
         names = usage.names(devices: selectedDevices);
         sitesByBrowser = usage.browserSites(fk, tk, devices: selectedDevices, startEpoch: sEp, endEpoch: eEp);
+        pagesByBrowser = usage.browserPages(fk, tk, devices: selectedDevices, startEpoch: sEp, endEpoch: eEp);
         activityStats = usage.activityStats(fk, tk, devices: selectedDevices, startEpoch: sEp, endEpoch: eEp);
-        resMap = (!Platform.isAndroid && MetricPrefs.enabled.value.any(procMetricIds.contains)) || !isLocalOnly
-            ? usage.resources(fk, tk, devices: selectedDevices)
-            : {};
+        final wantProc = (!Platform.isAndroid && MetricPrefs.enabled.value.any(procMetricIds.contains)) || !isLocalOnly;
+        resMap = wantProc ? usage.resources(fk, tk, devices: selectedDevices) : {};
+        if (splitRows) {
+          sitesByBrowserByDev = usage.browserSitesByDevice(fk, tk, devices: selectedDevices, startEpoch: sEp, endEpoch: eEp);
+          pagesByBrowserByDev = usage.browserPagesByDevice(fk, tk, devices: selectedDevices, startEpoch: sEp, endEpoch: eEp);
+          activityStatsByDev = {
+            for (final dev in selectedDevices) dev: usage.activityStats(fk, tk, devices: {dev}, startEpoch: sEp, endEpoch: eEp),
+          };
+          resMapByDev = wantProc
+              ? {for (final dev in selectedDevices) dev: usage.resources(fk, tk, devices: {dev})}
+              : {};
+          final timeOn = (!Platform.isAndroid && !MetricPrefs.has('notime')) || !isLocalOnly;
+          afkMsByDev = (timeOn && (ColumnPrefs.shown('realcol') || resSel.contains('realfocus')))
+              ? {for (final dev in selectedDevices) dev: usage.afk(fk, tk, devices: {dev})}
+              : {};
+        } else {
+          sitesByBrowserByDev = {};
+          pagesByBrowserByDev = {};
+          activityStatsByDev = {};
+          resMapByDev = {};
+          afkMsByDev = {};
+        }
         globalStats = usage.globalStats(fk, tk, devices: selectedDevices, startEpoch: sEp, endEpoch: eEp, localName: deviceName(), localPlatform: Platform.operatingSystem);
         rows = prepareRows(src, fk, tk);
         loadChart(force: true);
@@ -1239,14 +1359,35 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     TimeOfDay initToTime, {
     String? titleText,
   }) async {
-    final today = dateOnly(DateTime.now());
-    var dFrom = initFrom.isAfter(today) ? today : initFrom;
-    var dTo = initTo.isAfter(today) ? today : initTo;
+    var dFrom = initFrom;
+    var dTo = initTo;
     if (dTo.isBefore(dFrom)) dTo = dFrom;
+    final fDateCtl = TextEditingController(text: shown(dFrom));
+    final tDateCtl = TextEditingController(text: shown(dTo));
     final fHCtl = TextEditingController(text: two(initFromTime.hour));
     final fMCtl = TextEditingController(text: two(initFromTime.minute));
     final tHCtl = TextEditingController(text: two(initToTime.hour));
     final tMCtl = TextEditingController(text: two(initToTime.minute));
+
+    DateTime? parseDmy(String text) {
+      final m = RegExp(r'^(\d{1,2})\.(\d{1,2})\.(-?\d+)$').firstMatch(text.trim());
+      if (m == null) return null;
+      final day = int.tryParse(m[1]!);
+      final month = int.tryParse(m[2]!);
+      final year = int.tryParse(m[3]!);
+      if (day == null || month == null || year == null || year < -200000 || year > 200000) return null;
+      final dt = DateTime(year, month, day);
+      if (dt.year != year || dt.month != month || dt.day != day) return null;
+      return dt;
+    }
+
+    DateTime clampCal(DateTime d) {
+      final calMin = DateTime(1, 1, 1);
+      final calMax = DateTime(9999, 12, 31);
+      if (d.isBefore(calMin)) return calMin;
+      if (d.isAfter(calMax)) return calMax;
+      return d;
+    }
 
     TimeOfDay readTime(TextEditingController hc, TextEditingController mc, TimeOfDay fallback) {
       final h = int.tryParse(hc.text.trim()) ?? fallback.hour;
@@ -1262,6 +1403,8 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
             setDlg(() {
               dFrom = a;
               dTo = b;
+              fDateCtl.text = shown(a);
+              tDateCtl.text = shown(b);
               fHCtl.text = two(ta.hour);
               fMCtl.text = two(ta.minute);
               tHCtl.text = two(tb.hour);
@@ -1277,6 +1420,21 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
                   maxLength: 2,
                   textAlign: TextAlign.center,
                   decoration: const InputDecoration(isDense: true, counterText: ''),
+                  onChanged: (_) => setDlg(() {}),
+                ),
+              );
+
+          Widget dateField(TextEditingController ctl, bool bad) => SizedBox(
+                width: 120,
+                child: TextField(
+                  controller: ctl,
+                  keyboardType: TextInputType.datetime,
+                  decoration: InputDecoration(
+                    isDense: true,
+                    hintText: 'DD.MM.YYYY',
+                    errorStyle: const TextStyle(height: 0, fontSize: 0),
+                    errorText: bad ? '' : null,
+                  ),
                   onChanged: (_) => setDlg(() {}),
                 ),
               );
@@ -1300,17 +1458,24 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
             });
           }
 
+          final pFrom = parseDmy(fDateCtl.text);
+          final pTo = parseDmy(tDateCtl.text);
+          final fromDateBad = pFrom == null;
+          final toDateBad = pTo == null;
+          if (pFrom != null) dFrom = pFrom;
+          if (pTo != null) dTo = pTo;
           final ft = readTime(fHCtl, fMCtl, initFromTime);
           final tt = readTime(tHCtl, tMCtl, initToTime);
           final startDt = DateTime(dFrom.year, dFrom.month, dFrom.day, ft.hour, ft.minute);
           final endDt = DateTime(dTo.year, dTo.month, dTo.day, tt.hour, tt.minute);
-          final valid = !endDt.isBefore(startDt);
+          final rangeBad = pFrom != null && pTo != null && endDt.isBefore(startDt);
+          final valid = !fromDateBad && !toDateBad && !rangeBad;
 
           return AlertDialog(
             backgroundColor: cPanel,
             title: Text(titleText ?? tr('rangeDialogTitle')),
             content: SizedBox(
-              width: 390,
+              width: 400,
               child: selectableDialog(
                 SingleChildScrollView(
                   child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -1336,28 +1501,33 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
                     Text(tr('rangeFromLabel'), style: const TextStyle(color: cMuted, fontSize: 12, fontWeight: FontWeight.w700)),
                     const SizedBox(height: 6),
                     Row(children: [
-                      OutlinedButton.icon(
-                        icon: const Icon(Icons.calendar_today, size: 15),
-                        label: Text(shown(dFrom)),
+                      dateField(fDateCtl, fromDateBad),
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        icon: const Icon(Icons.calendar_today, size: 17, color: cPrimary),
                         onPressed: () async {
+                          final sCal = clampCal(dFrom);
+                          final eCal = clampCal(dTo.isBefore(dFrom) ? dFrom : dTo);
                           final picked = await showDateRangePicker(
                             context: c,
-                            firstDate: DateTime(2000),
-                            lastDate: today,
+                            firstDate: DateTime(1, 1, 1),
+                            lastDate: DateTime(9999, 12, 31),
                             errorFormatText: tr('dateFormatError'),
                             errorInvalidText: tr('dateOutOfRange'),
                             errorInvalidRangeText: tr('dateRangeError'),
-                            initialDateRange: DateTimeRange(start: dFrom, end: dTo),
+                            initialDateRange: DateTimeRange(start: sCal, end: eCal.isBefore(sCal) ? sCal : eCal),
                           );
                           if (picked != null) {
                             setDlg(() {
                               dFrom = dateOnly(picked.start);
                               dTo = dateOnly(picked.end);
+                              fDateCtl.text = shown(dFrom);
+                              tDateCtl.text = shown(dTo);
                             });
                           }
                         },
                       ),
-                      const SizedBox(width: 10),
+                      const SizedBox(width: 6),
                       timeField(fHCtl, 23),
                       const Padding(padding: EdgeInsets.symmetric(horizontal: 4), child: Text(':', style: TextStyle(fontWeight: FontWeight.w900))),
                       timeField(fMCtl, 59),
@@ -1372,22 +1542,29 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
                     Text(tr('rangeToLabel'), style: const TextStyle(color: cMuted, fontSize: 12, fontWeight: FontWeight.w700)),
                     const SizedBox(height: 6),
                     Row(children: [
-                      OutlinedButton.icon(
-                        icon: const Icon(Icons.calendar_today, size: 15),
-                        label: Text(shown(dTo)),
+                      dateField(tDateCtl, toDateBad),
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        icon: const Icon(Icons.calendar_today, size: 17, color: cPrimary),
                         onPressed: () async {
+                          final minD = clampCal(dFrom);
+                          final rawTo = clampCal(dTo);
+                          final initD = rawTo.isBefore(minD) ? minD : rawTo;
                           final picked = await showDatePicker(
                             context: c,
-                            initialDate: dTo,
-                            firstDate: dFrom,
-                            lastDate: today,
+                            initialDate: initD,
+                            firstDate: minD,
+                            lastDate: DateTime(9999, 12, 31),
                           );
                           if (picked != null) {
-                            setDlg(() => dTo = dateOnly(picked));
+                            setDlg(() {
+                              dTo = dateOnly(picked);
+                              tDateCtl.text = shown(dTo);
+                            });
                           }
                         },
                       ),
-                      const SizedBox(width: 10),
+                      const SizedBox(width: 6),
                       timeField(tHCtl, 23),
                       const Padding(padding: EdgeInsets.symmetric(horizontal: 4), child: Text(':', style: TextStyle(fontWeight: FontWeight.w900))),
                       timeField(tMCtl, 59),
@@ -1398,7 +1575,12 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
                         onPressed: () => editClock(false),
                       ),
                     ]),
-                    if (!valid)
+                    if (fromDateBad || toDateBad)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 10),
+                        child: Text(tr('dateFormatError'), style: const TextStyle(color: cDanger, fontSize: 12, fontWeight: FontWeight.w700)),
+                      )
+                    else if (rangeBad)
                       Padding(
                         padding: const EdgeInsets.only(top: 10),
                         child: Text(tr('dateRangeError'), style: const TextStyle(color: cDanger, fontSize: 12, fontWeight: FontWeight.w700)),
@@ -1420,6 +1602,8 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
         },
       ),
     );
+    fDateCtl.dispose();
+    tDateCtl.dispose();
     fHCtl.dispose();
     fMCtl.dispose();
     tHCtl.dispose();
@@ -1939,6 +2123,8 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   List<AppUsage> sortedRows() {
     final list = List<AppUsage>.from(rows);
     int val(AppUsage r) {
+      final st = statsOfRow(r);
+      final a = resOfRow(r);
       switch (sortKey) {
         case 'focused':
           return r.ms[0];
@@ -1953,21 +2139,21 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
         case 'total':
           return r.total;
         case 'opens':
-          return activityStats.opens[r.app] ?? 0;
+          return st.opens[r.app] ?? 0;
         case 'notifs':
-          return activityStats.notifs[r.app] ?? 0;
+          return st.notifs[r.app] ?? 0;
         case 'appbattery':
-          return activityStats.batteryTenths[r.app] ?? 0;
+          return st.batteryTenths[r.app] ?? 0;
         case 'cpu':
-          return resMap[r.app]?.cpuMs ?? 0;
+          return a?.cpuMs ?? 0;
         case 'ram':
-          return resMap[r.app]?.ramKb ?? 0;
+          return a?.ramKb ?? 0;
         case 'peak':
-          return resMap[r.app]?.peakKb ?? 0;
+          return a?.peakKb ?? 0;
         case 'ior':
-          return resMap[r.app]?.ior ?? 0;
+          return a?.ior ?? 0;
         case 'iow':
-          return resMap[r.app]?.iow ?? 0;
+          return a?.iow ?? 0;
         case 'now':
           return r.now == null ? 0 : 4 - r.now!;
         default:
@@ -2046,12 +2232,13 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       }
     }
     final avail = availableResourceIds();
+    const multiIds = [...allMetricIds, 'battery'];
     final ids = [
       if (resSel.contains('realfocus') && realFocusAvailable) 'realfocus',
       for (final id in statMetricIds) if (resSel.contains(id)) id,
       if (!showMultiState && resSel.contains('battery') && avail.contains('battery')) 'battery',
       if (showMultiState)
-        for (final id in allMetricIds) if (resSel.contains(id) && avail.contains(id)) id,
+        for (final id in multiIds) if (resSel.contains(id) && avail.contains(id)) id,
     ];
     if (ids.isEmpty) return tr('chartTitle');
     return ids.length == 1 ? metricName(ids.first) : tr('chartTitleLines');
@@ -2086,30 +2273,37 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> popover(BuildContext ctx, Widget Function(StateSetter set) body) async {
+  Future<void> popover(
+    BuildContext ctx,
+    Widget Function(StateSetter set) body, {
+    Offset? at,
+    double minWidth = 260,
+    double maxWidth = 380,
+  }) async {
     if (Platform.isAndroid) {
       buzz(1);
-      await showModalBottomSheet<void>(
+      await showDragSheet<void>(
         context: ctx,
-        backgroundColor: cBg,
-        isScrollControlled: true,
-        shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
-        builder: (c) => SafeArea(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(c).height * 0.78),
-            child: StatefulBuilder(
-              builder: (c, set) => SingleChildScrollView(child: body(set)),
-            ),
+        builder: (c) => ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(c).height * 0.75),
+          child: StatefulBuilder(
+            builder: (c, set) => SingleChildScrollView(child: body(set)),
           ),
         ),
       );
       seriesFocus.value = null;
       return;
     }
-    final box = ctx.findRenderObject() as RenderBox;
-    final overlay = Overlay.of(ctx).context.findRenderObject() as RenderBox;
-    final at = box.localToGlobal(Offset(0, box.size.height + 4), ancestor: overlay);
-    final pos = RelativeRect.fromLTRB(at.dx, at.dy, overlay.size.width - at.dx - box.size.width, overlay.size.height - at.dy);
+    final RelativeRect pos;
+    if (at != null) {
+      pos = menuPosition(at);
+    } else {
+      final box = ctx.findRenderObject() as RenderBox;
+      final overlay = Overlay.of(ctx).context.findRenderObject() as RenderBox;
+      final off = box.localToGlobal(Offset(0, box.size.height + 4), ancestor: overlay);
+      pos = RelativeRect.fromLTRB(off.dx, off.dy, overlay.size.width - off.dx - box.size.width, overlay.size.height - off.dy);
+    }
+    final maxH = MediaQuery.sizeOf(ctx).height * 0.75;
     await showMenu<void>(
       context: ctx,
       position: pos,
@@ -2124,8 +2318,8 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
           padding: EdgeInsets.zero,
           child: StatefulBuilder(
             builder: (c, set) => ConstrainedBox(
-              constraints: const BoxConstraints(minWidth: 260, maxWidth: 380),
-              child: body(set),
+              constraints: BoxConstraints(minWidth: minWidth, maxWidth: maxWidth, maxHeight: maxH),
+              child: SingleChildScrollView(child: body(set)),
             ),
           ),
         ),
@@ -2134,12 +2328,54 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     seriesFocus.value = null;
   }
 
+  Future<void> columnsPopover({BuildContext? ctx, Offset? at}) async {
+    await popover(
+      ctx ?? context,
+      (set) {
+        final ids = columnChoices();
+        final canReset = !Platform.isAndroid && (ColumnPrefs.widths.isNotEmpty || ColumnPrefs.order.isNotEmpty);
+        return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          popHeader(tr('colMenu')),
+          for (final id in ids)
+            popRow(columnLabel(id), ColumnPrefs.shown(id), () {
+              ColumnPrefs.set(id, !ColumnPrefs.shown(id));
+              set(() {});
+            }),
+          if (canReset) ...[
+            const Divider(height: 8),
+            MouseRegion(
+              cursor: SystemMouseCursors.click,
+              child: InkWell(
+                onTap: () {
+                  ColumnPrefs.resetWidths();
+                  set(() {});
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                  child: Row(children: [
+                    const Icon(Icons.restart_alt, size: 18, color: cMuted),
+                    const SizedBox(width: 10),
+                    Expanded(child: Text(tr('optResetWidths'), style: const TextStyle(color: cPrimary, fontWeight: FontWeight.w600))),
+                  ]),
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 6),
+        ]);
+      },
+      at: at,
+      minWidth: 210,
+      maxWidth: 320,
+    );
+  }
+
   Widget popHeader(String text) => Padding(
         padding: const EdgeInsets.fromLTRB(14, 10, 14, 4),
         child: Text(text, style: const TextStyle(color: cMuted, fontSize: 12, fontWeight: FontWeight.w800)),
       );
 
-  Widget popRow(String text, bool on, VoidCallback tap, {Color? dot, IconData? leading, bool radio = false, VoidCallback? enter, VoidCallback? leave, bool enabled = true}) {
+  Widget popRow(String text, bool on, VoidCallback tap, {Color? dot, IconData? leading, Widget? leadingWidget, bool radio = false, VoidCallback? enter, VoidCallback? leave, bool enabled = true}) {
     final icon = radio ? (on ? Icons.radio_button_checked : Icons.radio_button_unchecked) : (on ? Icons.check_box : Icons.check_box_outline_blank);
     return MouseRegion(
       cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
@@ -2152,7 +2388,10 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
           child: Row(children: [
             Icon(icon, size: 20, color: !enabled ? cMuted.withValues(alpha: 0.4) : (on ? cPrimary : cMuted)),
             const SizedBox(width: 10),
-            if (leading != null) ...[
+            if (leadingWidget != null) ...[
+              leadingWidget,
+              const SizedBox(width: 8),
+            ] else if (leading != null) ...[
               Icon(leading, size: 16, color: cMuted),
               const SizedBox(width: 8),
             ],
@@ -2167,18 +2406,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     );
   }
 
-  IconData platformIcon(String platform) {
-    switch (platform.toLowerCase()) {
-      case 'android':
-        return Icons.smartphone;
-      case 'macos':
-      case 'windows':
-      case 'linux':
-        return Icons.computer;
-      default:
-        return Icons.devices_other;
-    }
-  }
+  IconData platformIcon(String platform) => DeviceIconPrefs.defaultIconFor(platform);
 
   String deviceButtonLabel() {
     if (isLocalOnly) return tr('devLocal');
@@ -2210,6 +2438,8 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
           }
           only = null;
           expandedBrowsers.clear();
+          expandedDomains.clear();
+          expandedPages.clear();
           loadW0 = -1;
           dirty = true;
         });
@@ -2226,6 +2456,8 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
               ..addAll(allSelected ? const ['local'] : allIds);
             only = null;
             expandedBrowsers.clear();
+            expandedDomains.clear();
+            expandedPages.clear();
             loadW0 = -1;
             dirty = true;
           });
@@ -2233,31 +2465,70 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
           refresh();
         }, leading: Icons.devices),
         const Divider(height: 8),
-        popRow('${deviceName()} (${tr('devThisTag')})', selectedDevices.contains('local'), () => toggle('local'), leading: platformIcon(Platform.operatingSystem)),
+        popRow('${deviceName()} (${tr('devThisTag')})', selectedDevices.contains('local'), () => toggle('local'), leadingWidget: DeviceIconPrefs.iconWidget('local', Platform.operatingSystem, 16, cMuted)),
         for (final d in peerDevices)
-          popRow(d.name, selectedDevices.contains(d.id), () => toggle(d.id), leading: platformIcon(d.platform)),
+          popRow(d.name, selectedDevices.contains(d.id), () => toggle(d.id), leadingWidget: DeviceIconPrefs.iconWidget(d.id, d.platform, 16, cMuted)),
         const SizedBox(height: 6),
       ]);
     });
   }
 
-  Widget? remoteDeviceBadge(AppUsage r) {
+  Widget? remoteDeviceBadge(AppUsage r, {bool inlineLabel = false}) {
     final remotes = [for (final id in r.devices) if (id != 'local') id];
-    if (remotes.isEmpty) return null;
+    if (ViewPrefs.mergeDevices && remotes.isEmpty) return null;
+    if (r.devices.isEmpty) return null;
     final peerMap = {for (final d in peerDevices) d.id: d};
     final names = <String>[
       if (r.devices.contains('local')) deviceName(),
       for (final id in remotes) peerMap[id]?.name ?? id,
     ];
-    final icon = r.devices.length > 1 ? Icons.devices : platformIcon(peerMap[remotes.first]?.platform ?? '');
+    final iconSize = inlineLabel ? 13.0 : 15.0;
+    final Widget iconWidget;
+    if (r.devices.length > 1) {
+      iconWidget = Icon(Icons.devices, size: iconSize, color: cMuted);
+    } else {
+      final id = r.devices.first;
+      final plat = id == 'local' ? Platform.operatingSystem : (peerMap[id]?.platform ?? '');
+      iconWidget = DeviceIconPrefs.iconWidget(id, plat, iconSize, cMuted);
+    }
+    if (inlineLabel) {
+      return Row(mainAxisSize: MainAxisSize.min, children: [
+        iconWidget,
+        const SizedBox(width: 4),
+        Flexible(child: EllipsisText(names.join(', '), style: const TextStyle(color: cMuted, fontSize: 11, fontWeight: FontWeight.w600))),
+      ]);
+    }
     return Padding(
       padding: const EdgeInsets.only(left: 6),
       child: Tooltip(
         message: names.join(', '),
         waitDuration: const Duration(milliseconds: 200),
-        child: Icon(icon, size: 15, color: cMuted),
+        child: iconWidget,
       ),
     );
+  }
+
+  bool _hasStatMetricData(String id) {
+    if (resSel.contains(id)) return true;
+    switch (id) {
+      case 'opens':
+        return activityStats.opens.values.any((v) => v > 0);
+      case 'notifs':
+        return activityStats.notifs.values.any((v) => v > 0);
+      case 'unlocks':
+        return globalStats.any((g) => g.unlocks > 0);
+      case 'appbattery':
+        return activityStats.batteryTenths.values.any((v) => v > 0);
+      case 'power_sleep':
+      case 'power_hibernate':
+      case 'power_lock':
+      case 'power_reboot':
+      case 'power_shutdown':
+        final k = id.substring(6);
+        return globalStats.any((g) => (g.power[k]?.count ?? 0) > 0 || (g.power[k]?.durationMs ?? 0) > 0);
+      default:
+        return true;
+    }
   }
 
   Future<void> linesPopover(BuildContext ctx) async {
@@ -2265,10 +2536,9 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     await popover(ctx, (set) {
       final avail = availableResourceIds();
       final showBat = availableBattery();
-      final statIds = [for (final id in statMetricIds) if (id != 'appbattery' || showBat) id];
-      final ids = showMultiState
-          ? allMetricIds.where(avail.contains).toList()
-          : [if (avail.contains('battery')) 'battery'];
+      final statIds = [for (final id in statMetricIds) if ((id != 'appbattery' || showBat) && _hasStatMetricData(id)) id];
+      final baseIds = showMultiState ? const [...allMetricIds, 'battery'] : const ['battery'];
+      final ids = [for (final id in baseIds) if (avail.contains(id)) id];
       final q = searchCtl.text.trim().toLowerCase();
       bool matchesLabel(String label) => q.isEmpty || label.toLowerCase().contains(q);
       final showTimeMatch = matchesLabel(tr('lineTime'));
@@ -2295,11 +2565,18 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
           padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
           child: TextField(
             controller: searchCtl,
-            style: const TextStyle(fontSize: 13),
+            style: const TextStyle(fontSize: 13, color: cPrimary),
             decoration: InputDecoration(
               isDense: true,
+              filled: true,
+              fillColor: cPanel,
+              contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               prefixIcon: const Icon(Icons.search, size: 18, color: cMuted),
               hintText: tr('searchLines'),
+              hintStyle: const TextStyle(color: cMuted, fontSize: 13),
+              border: OutlineInputBorder(borderRadius: BorderRadius.circular(rSm), borderSide: const BorderSide(color: cBorder)),
+              enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(rSm), borderSide: const BorderSide(color: cBorder)),
+              focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(rSm), borderSide: const BorderSide(color: cPrimary)),
               suffixIcon: q.isEmpty
                   ? null
                   : IconButton(
@@ -2359,28 +2636,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     searchCtl.dispose();
   }
 
-  Future<void> columnsSheet() async {
-    buzz(1);
-    await showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: cBg,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
-      builder: (c) => StatefulBuilder(
-        builder: (c, set) => SafeArea(
-          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-            popHeader(tr('optColumns')),
-            for (final id in columnChoices())
-              popRow(columnLabel(id), ColumnPrefs.shown(id), () {
-                ColumnPrefs.set(id, !ColumnPrefs.shown(id));
-                set(() {});
-              }),
-            const SizedBox(height: 8),
-          ]),
-        ),
-      ),
-    );
-  }
-
   Widget durationField(TextEditingController ctl, void Function(int) apply, StateSetter set, {double right = 14}) {
     final bad = ctl.text.trim().isNotEmpty && parseDuration(ctl.text) == null;
     return Padding(
@@ -2403,7 +2658,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     final maxCtl = TextEditingController(text: ViewPrefs.maxSec == 0 ? '' : durationText(ViewPrefs.maxSec));
     var maxOpen = ViewPrefs.maxSec > 0;
     await popover(ctx, (set) {
-      final cols = columnChoices();
       return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
         if (showMultiState) ...[
           popHeader(tr('optMode')),
@@ -2412,34 +2666,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
               setState(() => metric = m);
               set(() {});
             }, radio: true),
-        ],
-        if (narrow && !Platform.isAndroid) ...[
-          popHeader(tr('optColumns')),
-          for (final id in cols)
-            popRow(columnLabel(id), ColumnPrefs.shown(id), () {
-              ColumnPrefs.set(id, !ColumnPrefs.shown(id));
-              set(() {});
-            }),
-        ],
-        if (!narrow && !Platform.isAndroid && (ColumnPrefs.widths.isNotEmpty || ColumnPrefs.order.isNotEmpty)) ...[
-          popHeader(tr('optColumns')),
-          MouseRegion(
-            cursor: SystemMouseCursors.click,
-            child: InkWell(
-              onTap: () {
-                ColumnPrefs.resetWidths();
-                set(() {});
-              },
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                child: Row(children: [
-                  const Icon(Icons.restart_alt, size: 20, color: cMuted),
-                  const SizedBox(width: 10),
-                  Expanded(child: Text(tr('optResetWidths'), style: const TextStyle(color: cPrimary, fontWeight: FontWeight.w600))),
-                ]),
-              ),
-            ),
-          ),
         ],
         popHeader(tr('optChart')),
         popRow(tr('avgLine'), ViewPrefs.avgLine, () {
@@ -2450,7 +2676,32 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
           ViewPrefs.update(cmp: !ViewPrefs.compare);
           set(() {});
         }),
-        popHeader(tr('optMinSec')),
+        popRow(tr('optMinMax'), ViewPrefs.minMaxMarks, () {
+          ViewPrefs.update(minMax: !ViewPrefs.minMaxMarks);
+          set(() {});
+        }),
+        popRow(tr('optChartForecast'), ViewPrefs.forecastLine, () {
+          ViewPrefs.update(forecast: !ViewPrefs.forecastLine);
+          set(() {});
+        }),
+        popRow(tr('optTipAllLines'), ViewPrefs.tipAllLines, () {
+          ViewPrefs.update(tipAll: !ViewPrefs.tipAllLines);
+          set(() {});
+        }),
+        if (peerDevices.isNotEmpty)
+          popRow(tr('optMergeDevices'), ViewPrefs.mergeDevices, () {
+            ViewPrefs.update(mergeDev: !ViewPrefs.mergeDevices);
+            only = null;
+            expandedBrowsers.clear();
+            expandedDomains.clear();
+            expandedPages.clear();
+            set(() {});
+          }),
+        popHeader(tr('optFilterDur')),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 2, 14, 2),
+          child: Text(tr('optMinSec'), style: const TextStyle(color: cMuted, fontSize: 11, fontWeight: FontWeight.w700)),
+        ),
         Row(children: [
           Expanded(child: durationField(minCtl, (n) => ViewPrefs.update(sec: n), set, right: 4)),
           MouseRegion(
@@ -2465,7 +2716,10 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
           ),
         ]),
         if (maxOpen) ...[
-          popHeader(tr('optMaxSec')),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 4, 14, 2),
+            child: Text(tr('optMaxSec'), style: const TextStyle(color: cMuted, fontSize: 11, fontWeight: FontWeight.w700)),
+          ),
           durationField(maxCtl, (n) => ViewPrefs.update(max: n), set),
         ],
         const SizedBox(height: 6),
@@ -2513,8 +2767,9 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     final avail = availableResourceIds();
     final hasRealFocus = resSel.contains('realfocus') && realFocusAvailable;
     final activeStat = [for (final id in statMetricIds) if (resSel.contains(id)) id];
+    const multiIds = [...allMetricIds, 'battery'];
     final activeRes = showMultiState
-        ? [for (final id in allMetricIds) if (resSel.contains(id) && avail.contains(id)) id]
+        ? [for (final id in multiIds) if (resSel.contains(id) && avail.contains(id)) id]
         : [if (resSel.contains('battery') && avail.contains('battery')) 'battery'];
     final lineCount = (showTime ? 1 : 0) + (hasRealFocus ? 1 : 0) + activeStat.length + activeRes.length;
     final noLines = lineCount == 0;
@@ -2703,6 +2958,9 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
             previous: previous,
             avgLine: ViewPrefs.avgLine,
             compare: ViewPrefs.compare,
+            minMaxMarks: ViewPrefs.minMaxMarks,
+            forecastLine: ViewPrefs.forecastLine,
+            tipAllLines: ViewPrefs.tipAllLines,
             initFrom: customChartInitFrom,
             initTo: customChartInitTo,
             series: seriesList,
@@ -2712,16 +2970,34 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   }
 
   Widget wideTable(TextStyle head) {
-    Widget hov(String? app, Widget child, {AppUsage? row}) => MouseRegion(
-          onEnter: app == null ? null : (_) => setState(() => hoverApp = app),
-          onExit: app == null ? null : (_) => setState(() => hoverApp = hoverApp == app ? null : hoverApp),
-          child: row == null ? child : GestureDetector(behavior: HitTestBehavior.opaque, onSecondaryTapUp: (d) => rowMenu(row, d.globalPosition), child: child),
-        );
-    Widget cell(String t, AppUsage row, {TextStyle? style}) => hov(
+    Widget hov(String rKey, String rApp, Widget child, {AppUsage? row}) {
+      final hovered = ValueListenableBuilder<String?>(
+        valueListenable: _hoverRowKey,
+        child: child,
+        builder: (context, hKey, inner) {
+          final bg = only == rApp
+              ? null
+              : (menuApp == rApp
+                  ? cSoft.withValues(alpha: 0.7)
+                  : (hKey == rKey ? cSoft.withValues(alpha: 0.35) : null));
+          return bg == null ? inner! : ColoredBox(color: bg, child: inner);
+        },
+      );
+      return MouseRegion(
+        onEnter: (_) => _hoverRowKey.value = rKey,
+        onExit: (_) {
+          if (_hoverRowKey.value == rKey) _hoverRowKey.value = null;
+        },
+        child: row == null ? hovered : GestureDetector(behavior: HitTestBehavior.opaque, onSecondaryTapUp: (d) => rowMenu(row, d.globalPosition), child: hovered),
+      );
+    }
+
+    Widget cell(String t, AppUsage row, String rKey, {TextStyle? style}) => hov(
+          rKey,
           row.app,
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
-            child: selectableDialog(EllipsisText(t, style: style)),
+            child: EllipsisText(t, style: style),
           ),
           row: row,
         );
@@ -2730,38 +3006,37 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     return LayoutBuilder(builder: (context, area) => wideTableBody(head, ids, cols, area.maxWidth, hov, cell));
   }
 
-  Widget wideTableBody(TextStyle head, List<String> ids, int cols, double maxWidth, Widget Function(String?, Widget, {AppUsage? row}) hov, Widget Function(String, AppUsage, {TextStyle? style}) cell) {
+  Widget wideTableBody(
+    TextStyle head,
+    List<String> ids,
+    int cols,
+    double maxWidth,
+    Widget Function(String, String, Widget, {AppUsage? row}) hov,
+    Widget Function(String, AppUsage, String, {TextStyle? style}) cell,
+  ) {
     final w = ColumnPrefs.widths;
     final keys = ['app', ...ids];
-    return ValueListenableBuilder<Map<String, double>>(
-      valueListenable: _dragWidths,
-      builder: (context, dragW, _) {
-        final eff = <String, double>{for (final k in keys) k: math.max(colMin(k, head), dragW[k] ?? w[k] ?? (k == 'app' ? 220.0 : 110.0))};
-        final base = eff.values.fold<double>(0, (a, b) => a + b) + 44;
-        if (w['app'] == null && dragW['app'] == null && base < maxWidth) eff['app'] = eff['app']! + (maxWidth - base);
-        final total = eff.values.fold<double>(0, (a, b) => a + b) + 44;
-        final table = RepaintBoundary(
-          child: Table(
-            columnWidths: <int, TableColumnWidth>{
-              for (var i = 0; i < keys.length; i++) i: FixedColumnWidth(eff[keys[i]]!),
-              cols: const FixedColumnWidth(44),
-            },
+    final sorted = sortedRows();
+    final tableRows = <TableRow>[
+      TableRow(children: [
+        sortHead(tr('app'), 'app', head, resize: true),
+        for (final id in ids) sortHead(columnLabel(id), id, head, resize: true),
+        const SizedBox.shrink(),
+      ]),
+      for (final r in sorted) ...[
+        () {
+          final rKey = rowKey(r);
+          final bId = Usage.browserIdForApp(r.app);
+          final sites = bId == null ? const <SiteUsage>[] : sitesForRow(r, bId);
+          final expanded = sites.isNotEmpty && expandedBrowsers.contains(rKey);
+          return TableRow(
+            decoration: only == r.app
+                ? BoxDecoration(color: cSoft.withValues(alpha: 0.4), borderRadius: BorderRadius.circular(8), border: Border.all(color: cPrimary))
+                : const BoxDecoration(border: Border(top: BorderSide(color: cBorder))),
             children: [
-        TableRow(children: [
-          sortHead(tr('app'), 'app', head, resize: true),
-          for (final id in ids) sortHead(columnLabel(id), id, head, resize: true),
-          const SizedBox.shrink(),
-        ]),
-        for (final r in sortedRows()) ...[
-          () {
-            final bId = Usage.browserIdForApp(r.app);
-            final sites = bId == null ? const <SiteUsage>[] : (sitesByBrowser[bId] ?? const <SiteUsage>[]);
-            final expanded = sites.isNotEmpty && expandedBrowsers.contains(r.app);
-            return TableRow(
-              decoration: only == r.app
-                  ? BoxDecoration(color: cSoft.withValues(alpha: 0.4), borderRadius: BorderRadius.circular(8), border: Border.all(color: cPrimary))
-                  : BoxDecoration(color: menuApp == r.app ? cSoft.withValues(alpha: 0.7) : (hoverApp == r.app ? cSoft.withValues(alpha: 0.35) : null), border: const Border(top: BorderSide(color: cBorder))),
-              children: [
+              hov(
+                rKey,
+                r.app,
                 GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   onTap: () => toggleOnly(r.app),
@@ -2770,8 +3045,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
                     mouseCursor: SystemMouseCursors.click,
                     child: MouseRegion(
                       cursor: SystemMouseCursors.click,
-                      onEnter: (_) => setState(() => hoverApp = r.app),
-                      onExit: (_) => setState(() => hoverApp = hoverApp == r.app ? null : hoverApp),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
                         child: Row(children: [
@@ -2786,7 +3059,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
                           if (sites.isNotEmpty)
                             InkWell(
                               borderRadius: BorderRadius.circular(6),
-                              onTap: () => setState(() => expanded ? expandedBrowsers.remove(r.app) : expandedBrowsers.add(r.app)),
+                              onTap: () => setState(() => expanded ? expandedBrowsers.remove(rKey) : expandedBrowsers.add(rKey)),
                               child: Padding(
                                 padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
                                 child: Icon(expanded ? Icons.keyboard_arrow_down : Icons.keyboard_arrow_right, size: 18, color: cPrimary),
@@ -2797,19 +3070,27 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
                     ),
                   ),
                 ),
-                for (final id in ids)
-                  if (id == 'now') hov(r.app, nowCell(r), row: r) else cell(cellText(id, r), r, style: id == 'total' ? const TextStyle(fontWeight: FontWeight.w800) : null),
-                hov(r.app, Align(alignment: Alignment.center, child: hideButton(r)), row: r),
-              ],
-            );
-          }(),
-          if (Usage.browserIdForApp(r.app) != null && expandedBrowsers.contains(r.app))
-            for (final s in (sitesByBrowser[Usage.browserIdForApp(r.app)!] ?? const <SiteUsage>[]).take(8))
-              TableRow(
+              ),
+              for (final id in ids)
+                if (id == 'now') hov(rKey, r.app, nowCell(r), row: r) else cell(cellText(id, r), r, rKey, style: id == 'total' ? const TextStyle(fontWeight: FontWeight.w800) : null),
+              hov(rKey, r.app, Align(alignment: Alignment.center, child: hideButton(r)), row: r),
+            ],
+          );
+        }(),
+        if (Usage.browserIdForApp(r.app) != null && expandedBrowsers.contains(rowKey(r)))
+          for (final s in sitesForRow(r, Usage.browserIdForApp(r.app)!)) ...[
+            () {
+              final rKey = rowKey(r);
+              final bId = Usage.browserIdForApp(r.app)!;
+              final dKey = '$rKey\u0000$bId\u0000${s.domain}';
+              final pages = pagesForDomain(r, bId, s.domain);
+              final dExpanded = pages.isNotEmpty && expandedDomains.contains(dKey);
+              return TableRow(
                 decoration: BoxDecoration(color: cSoft.withValues(alpha: 0.18)),
                 children: [
                   GestureDetector(
                     behavior: HitTestBehavior.opaque,
+                    onTap: pages.isNotEmpty ? () => setState(() => dExpanded ? expandedDomains.remove(dKey) : expandedDomains.add(dKey)) : null,
                     onSecondaryTapUp: (d) => siteMenu(s, r, d.globalPosition),
                     child: Tooltip(
                       message: s.title.trim().isNotEmpty && s.title.trim() != s.domain ? '${s.displayTitle}\n${s.domain}' : s.openUrl,
@@ -2817,6 +3098,10 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
                       child: Padding(
                         padding: const EdgeInsets.fromLTRB(36, 4, 6, 4),
                         child: Row(children: [
+                          if (pages.isNotEmpty) ...[
+                            Icon(dExpanded ? Icons.keyboard_arrow_down : Icons.keyboard_arrow_right, size: 16, color: cMuted),
+                            const SizedBox(width: 2),
+                          ],
                           const Icon(Icons.public, size: 14, color: cMuted),
                           const SizedBox(width: 6),
                           Expanded(child: EllipsisText(s.displayTitle, style: const TextStyle(color: cPrimary, fontSize: 12, fontWeight: FontWeight.w600))),
@@ -2838,10 +3123,102 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
                     ),
                   const SizedBox.shrink(),
                 ],
-              ),
-        ],
+              );
+            }(),
+            if (expandedDomains.contains('${rowKey(r)}\u0000${Usage.browserIdForApp(r.app)!}\u0000${s.domain}'))
+              for (final p in pagesForDomain(r, Usage.browserIdForApp(r.app)!, s.domain)) ...[
+                () {
+                  final pKey = '${rowKey(r)}\u0000${Usage.browserIdForApp(r.app)!}\u0000${s.domain}\u0000${p.page}';
+                  final qParams = urlParamsOf(p.openUrl);
+                  final pExpanded = qParams.isNotEmpty && expandedPages.contains(pKey);
+                  final pageSite = SiteUsage(p.browser, p.domain, p.ms, p.title, p.openUrl);
+                  return TableRow(
+                    decoration: BoxDecoration(color: cSoft.withValues(alpha: 0.11)),
+                    children: [
+                      GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: qParams.isNotEmpty
+                            ? () => setState(() => pExpanded ? expandedPages.remove(pKey) : expandedPages.add(pKey))
+                            : null,
+                        onSecondaryTapUp: (d) => siteMenu(pageSite, r, d.globalPosition),
+                        child: Tooltip(
+                          message: '${p.displayTitle}\n${p.openUrl}',
+                          waitDuration: const Duration(milliseconds: 350),
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(54, 4, 6, 4),
+                            child: Row(children: [
+                              if (qParams.isNotEmpty) ...[
+                                Icon(pExpanded ? Icons.keyboard_arrow_down : Icons.keyboard_arrow_right, size: 15, color: cMuted),
+                                const SizedBox(width: 2),
+                              ],
+                              const Icon(Icons.description_outlined, size: 13, color: cMuted),
+                              const SizedBox(width: 6),
+                              Expanded(child: EllipsisText(p.displayTitle, style: const TextStyle(color: cPrimary, fontSize: 11.5))),
+                            ]),
+                          ),
+                        ),
+                      ),
+                      for (final id in ids)
+                        GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onSecondaryTapUp: (d) => siteMenu(pageSite, r, d.globalPosition),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                            child: EllipsisText(
+                              id == 'focused' || id == 'total' ? formatMs(p.ms) : '',
+                              style: const TextStyle(color: cMuted, fontSize: 11.5),
+                            ),
+                          ),
+                        ),
+                      const SizedBox.shrink(),
+                    ],
+                  );
+                }(),
+                if (expandedPages.contains('${rowKey(r)}\u0000${Usage.browserIdForApp(r.app)!}\u0000${s.domain}\u0000${p.page}'))
+                  for (final kv in urlParamsOf(p.openUrl))
+                    TableRow(
+                      decoration: BoxDecoration(color: cSoft.withValues(alpha: 0.06)),
+                      children: [
+                        InkWell(
+                          onTap: () {
+                            final pair = '${kv.key}=${kv.value}';
+                            Clipboard.setData(ClipboardData(text: pair));
+                            toast('${tr('urlCopied')}: $pair');
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(74, 3, 6, 3),
+                            child: Row(children: [
+                              const Icon(Icons.tag, size: 12, color: cMuted),
+                              const SizedBox(width: 6),
+                              Expanded(child: EllipsisText('${kv.key} = ${kv.value}', style: const TextStyle(color: cMuted, fontSize: 11))),
+                            ]),
+                          ),
+                        ),
+                        for (var i = 0; i < ids.length; i++) const SizedBox.shrink(),
+                        const SizedBox.shrink(),
+                      ],
+                    ),
+              ],
           ],
-        ),
+      ],
+    ];
+    return ValueListenableBuilder<Map<String, double>>(
+      valueListenable: _dragWidths,
+      builder: (context, dragW, _) {
+        final eff = <String, double>{for (final k in keys) k: math.max(colMin(k, head), dragW[k] ?? w[k] ?? (k == 'app' ? 220.0 : 110.0))};
+        final base = eff.values.fold<double>(0, (a, b) => a + b) + 44;
+        if (w['app'] == null && dragW['app'] == null && base < maxWidth) eff['app'] = eff['app']! + (maxWidth - base);
+        final total = eff.values.fold<double>(0, (a, b) => a + b) + 44;
+        final table = RepaintBoundary(
+          child: selectableDialog(
+            Table(
+              columnWidths: <int, TableColumnWidth>{
+                for (var i = 0; i < keys.length; i++) i: FixedColumnWidth(eff[keys[i]]!),
+                cols: const FixedColumnWidth(44),
+              },
+              children: tableRows,
+            ),
+          ),
         );
         if (total <= maxWidth + 0.5) return table;
         return Scrollbar(
@@ -2916,115 +3293,210 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
             });
           },
         ),
-        IconButton(
-          tooltip: tr('optColumns'),
-          visualDensity: VisualDensity.compact,
-          icon: const Icon(Icons.view_column_outlined, size: 18, color: cMuted),
-          onPressed: columnsSheet,
+        Builder(
+          builder: (bCtx) => IconButton(
+            tooltip: tr('optColumns'),
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.view_column_outlined, size: 18, color: cMuted),
+            onPressed: () => columnsPopover(ctx: bCtx),
+          ),
         ),
       ]),
       for (final r in sortedRows()) ...[
         () {
+          final rKey = rowKey(r);
           final bId = Usage.browserIdForApp(r.app);
-          final sites = bId == null ? const <SiteUsage>[] : (sitesByBrowser[bId] ?? const <SiteUsage>[]);
-          final expanded = sites.isNotEmpty && expandedBrowsers.contains(r.app);
+          final sites = bId == null ? const <SiteUsage>[] : sitesForRow(r, bId);
+          final expanded = sites.isNotEmpty && expandedBrowsers.contains(rKey);
           final titleWidget = EllipsisText(r.title, style: const TextStyle(fontWeight: FontWeight.w800));
           final metricIds = <String>[for (final id in ids) if (id != 'total' && id != 'now') id];
           final visibleMetrics = metricIds.length <= 4
               ? metricIds
               : [for (final id in metricIds) if (cellText(id, r) != '-') id];
-          final cardBg = menuApp == r.app
-              ? cSoft.withValues(alpha: 0.7)
-              : (hoverApp == r.app ? cSoft.withValues(alpha: 0.35) : (only == r.app ? cSoft.withValues(alpha: 0.25) : null));
 
-          final cardBody = Container(
-            width: double.infinity,
-            margin: const EdgeInsets.only(top: 8),
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: cardBg,
-              borderRadius: BorderRadius.circular(rMd),
-              border: Border.all(color: only == r.app ? cPrimary : cBorder),
-            ),
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Row(children: [
-                if (liveMode && ids.contains('now')) ...[
-                  Container(width: 8, height: 8, decoration: BoxDecoration(color: r.now == null ? cMuted : stateColor(r.now), shape: BoxShape.circle)),
-                  const SizedBox(width: 8),
-                ],
-                AppIcon(title: r.title, path: r.path, size: 22),
+          final cardContent = Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(children: [
+              if (liveMode && ids.contains('now')) ...[
+                Container(width: 8, height: 8, decoration: BoxDecoration(color: r.now == null ? cMuted : stateColor(r.now), shape: BoxShape.circle)),
                 const SizedBox(width: 8),
-                Expanded(
-                  child: Row(mainAxisSize: MainAxisSize.min, children: [
-                    Flexible(child: !Platform.isAndroid && useButtons ? selectableDialog(titleWidget) : titleWidget),
-                    if (remoteDeviceBadge(r) case final b?) b,
-                  ]),
+              ],
+              AppIcon(title: r.title, path: r.path, size: 22),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(mainAxisSize: MainAxisSize.min, children: [
+                      Flexible(child: !Platform.isAndroid && useButtons ? selectableDialog(titleWidget) : titleWidget),
+                      if (!Platform.isAndroid && remoteDeviceBadge(r) case final b?) b,
+                    ]),
+                    if (Platform.isAndroid && remoteDeviceBadge(r, inlineLabel: true) case final b?) ...[
+                      const SizedBox(height: 2),
+                      b,
+                    ],
+                  ],
                 ),
-                if (sites.isNotEmpty)
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
-                    icon: Icon(expanded ? Icons.keyboard_arrow_down : Icons.keyboard_arrow_right, size: 20, color: cPrimary),
-                    onPressed: () => setState(() => expanded ? expandedBrowsers.remove(r.app) : expandedBrowsers.add(r.app)),
-                  ),
-                if (ids.contains('total')) Text(formatMs(r.total), style: const TextStyle(fontWeight: FontWeight.w900)),
-                if (Platform.isAndroid && useButtons)
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
-                    icon: const Icon(Icons.more_vert, size: 18, color: cMuted),
-                    onPressed: () => androidMenu(r),
-                  ),
-                if (useButtons) hideButton(r),
-              ]),
-              if (visibleMetrics.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                LayoutBuilder(
-                  builder: (context, area) {
-                    final cellW = math.max(110.0, (area.maxWidth - 8) / 2);
-                    return Wrap(
-                      spacing: 8,
-                      runSpacing: 6,
-                      children: [
-                        for (final id in visibleMetrics)
-                          SizedBox(
-                            width: cellW,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                              decoration: BoxDecoration(
-                                color: cSoft.withValues(alpha: 0.28),
-                                borderRadius: BorderRadius.circular(rSm),
+              ),
+              if (sites.isNotEmpty)
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  icon: Icon(expanded ? Icons.keyboard_arrow_down : Icons.keyboard_arrow_right, size: 20, color: cPrimary),
+                  onPressed: () => setState(() => expanded ? expandedBrowsers.remove(rKey) : expandedBrowsers.add(rKey)),
+                ),
+              if (ids.contains('total')) Text(formatMs(r.total), style: const TextStyle(fontWeight: FontWeight.w900)),
+              if (Platform.isAndroid && useButtons)
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.more_vert, size: 18, color: cMuted),
+                  onPressed: () => androidMenu(r),
+                ),
+              if (useButtons) hideButton(r),
+            ]),
+            if (visibleMetrics.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              LayoutBuilder(
+                builder: (context, area) {
+                  final cellW = math.max(110.0, (area.maxWidth - 8) / 2);
+                  return Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      for (final id in visibleMetrics)
+                        SizedBox(
+                          width: cellW,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                            decoration: BoxDecoration(
+                              color: cSoft.withValues(alpha: 0.28),
+                              borderRadius: BorderRadius.circular(rSm),
+                            ),
+                            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                              EllipsisText(columnLabel(id), style: const TextStyle(color: cMuted, fontSize: 11)),
+                              const SizedBox(height: 1),
+                              EllipsisText(cellText(id, r), style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                            ]),
+                          ),
+                        ),
+                    ],
+                  );
+                },
+              ),
+            ],
+            if (expanded) ...[
+              const Divider(height: 14),
+              for (final s in sites) ...[
+                () {
+                  final bId = Usage.browserIdForApp(r.app)!;
+                  final dKey = '$rKey\u0000$bId\u0000${s.domain}';
+                  final pages = pagesForDomain(r, bId, s.domain);
+                  final dExpanded = pages.isNotEmpty && expandedDomains.contains(dKey);
+                  return Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Row(children: [
+                      if (pages.isNotEmpty)
+                        InkWell(
+                          borderRadius: BorderRadius.circular(6),
+                          onTap: () => setState(() => dExpanded ? expandedDomains.remove(dKey) : expandedDomains.add(dKey)),
+                          child: Padding(
+                            padding: const EdgeInsets.all(2),
+                            child: Icon(dExpanded ? Icons.keyboard_arrow_down : Icons.keyboard_arrow_right, size: 18, color: cMuted),
+                          ),
+                        ),
+                      Expanded(
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTapUp: (d) => siteMenu(s, r, Platform.isAndroid ? null : d.globalPosition),
+                          onSecondaryTapUp: (d) => siteMenu(s, r, d.globalPosition),
+                          child: Row(children: [
+                            const Icon(Icons.public, size: 14, color: cMuted),
+                            const SizedBox(width: 6),
+                            Expanded(child: EllipsisText(s.displayTitle, style: const TextStyle(color: cPrimary, fontSize: 12))),
+                            Text(formatMs(s.ms), style: const TextStyle(color: cMuted, fontSize: 12, fontWeight: FontWeight.w700)),
+                          ]),
+                        ),
+                      ),
+                    ]),
+                  );
+                }(),
+                if (expandedDomains.contains('$rKey\u0000${Usage.browserIdForApp(r.app)!}\u0000${s.domain}'))
+                  for (final p in pagesForDomain(r, Usage.browserIdForApp(r.app)!, s.domain)) ...[
+                    () {
+                      final pKey = '$rKey\u0000${Usage.browserIdForApp(r.app)!}\u0000${s.domain}\u0000${p.page}';
+                      final qParams = urlParamsOf(p.openUrl);
+                      final pExpanded = qParams.isNotEmpty && expandedPages.contains(pKey);
+                      final pageSite = SiteUsage(p.browser, p.domain, p.ms, p.title, p.openUrl);
+                      return Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 3, 0, 0),
+                        child: Row(children: [
+                          if (qParams.isNotEmpty)
+                            InkWell(
+                              borderRadius: BorderRadius.circular(6),
+                              onTap: () => setState(() => pExpanded ? expandedPages.remove(pKey) : expandedPages.add(pKey)),
+                              child: Padding(
+                                padding: const EdgeInsets.all(2),
+                                child: Icon(pExpanded ? Icons.keyboard_arrow_down : Icons.keyboard_arrow_right, size: 16, color: cMuted),
                               ),
-                              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                                EllipsisText(columnLabel(id), style: const TextStyle(color: cMuted, fontSize: 11)),
-                                const SizedBox(height: 1),
-                                EllipsisText(cellText(id, r), style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                            ),
+                          Expanded(
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTapUp: (d) => siteMenu(pageSite, r, Platform.isAndroid ? null : d.globalPosition),
+                              onSecondaryTapUp: (d) => siteMenu(pageSite, r, d.globalPosition),
+                              child: Row(children: [
+                                const Icon(Icons.description_outlined, size: 13, color: cMuted),
+                                const SizedBox(width: 6),
+                                Expanded(child: EllipsisText(p.displayTitle, style: const TextStyle(color: cPrimary, fontSize: 11.5))),
+                                Text(formatMs(p.ms), style: const TextStyle(color: cMuted, fontSize: 11.5, fontWeight: FontWeight.w600)),
                               ]),
                             ),
                           ),
-                      ],
-                    );
-                  },
+                        ]),
+                      );
+                    }(),
+                    if (expandedPages.contains('$rKey\u0000${Usage.browserIdForApp(r.app)!}\u0000${s.domain}\u0000${p.page}'))
+                      for (final kv in urlParamsOf(p.openUrl))
+                        InkWell(
+                          onTap: () {
+                            final pair = '${kv.key}=${kv.value}';
+                            Clipboard.setData(ClipboardData(text: pair));
+                            toast('${tr('urlCopied')}: $pair');
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(40, 2, 0, 2),
+                            child: Row(children: [
+                              const Icon(Icons.tag, size: 12, color: cMuted),
+                              const SizedBox(width: 6),
+                              Expanded(child: EllipsisText('${kv.key} = ${kv.value}', style: const TextStyle(color: cMuted, fontSize: 11))),
+                            ]),
+                          ),
+                        ),
+                  ],
+              ],
+            ],
+          ]);
+
+          final cardBody = ValueListenableBuilder<String?>(
+            valueListenable: _hoverRowKey,
+            child: cardContent,
+            builder: (context, hKey, inner) {
+              final cardBg = menuApp == r.app
+                  ? cSoft.withValues(alpha: 0.7)
+                  : (hKey == rKey ? cSoft.withValues(alpha: 0.35) : (only == r.app ? cSoft.withValues(alpha: 0.25) : null));
+              return Container(
+                width: double.infinity,
+                margin: const EdgeInsets.only(top: 8),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: cardBg,
+                  borderRadius: BorderRadius.circular(rMd),
+                  border: Border.all(color: only == r.app ? cPrimary : cBorder),
                 ),
-              ],
-              if (expanded) ...[
-                const Divider(height: 14),
-                for (final s in sites.take(6))
-                  GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTapUp: (d) => siteMenu(s, r, Platform.isAndroid ? null : d.globalPosition),
-                    onSecondaryTapUp: (d) => siteMenu(s, r, d.globalPosition),
-                    child: Padding(
-                      padding: const EdgeInsets.only(top: 4),
-                      child: Row(children: [
-                        const Icon(Icons.public, size: 14, color: cMuted),
-                        const SizedBox(width: 6),
-                        Expanded(child: EllipsisText(s.displayTitle, style: const TextStyle(color: cPrimary, fontSize: 12))),
-                        Text(formatMs(s.ms), style: const TextStyle(color: cMuted, fontSize: 12, fontWeight: FontWeight.w700)),
-                      ]),
-                    ),
-                  ),
-              ],
-            ]),
+                child: inner,
+              );
+            },
           );
+
           final wrappedCard = GestureDetector(
             behavior: HitTestBehavior.opaque,
             onTap: () => toggleOnly(r.app),
@@ -3035,8 +3507,10 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
           if (Platform.isAndroid) return wrappedCard;
           return MouseRegion(
             cursor: SystemMouseCursors.click,
-            onEnter: (_) => setState(() => hoverApp = r.app),
-            onExit: (_) => setState(() => hoverApp = hoverApp == r.app ? null : hoverApp),
+            onEnter: (_) => _hoverRowKey.value = rKey,
+            onExit: (_) {
+              if (_hoverRowKey.value == rKey) _hoverRowKey.value = null;
+            },
             child: wrappedCard,
           );
         }(),
@@ -3096,6 +3570,17 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     const head = TextStyle(color: cMuted, fontWeight: FontWeight.w800, fontSize: 12);
     const valStyle = TextStyle(fontWeight: FontWeight.w700, fontSize: 13);
 
+    if (Platform.isAndroid && narrow) {
+      final totalAllMs = globalStats.fold<int>(0, (sum, d) => sum + d.totalMs);
+      return Panel(
+        padding: const EdgeInsets.all(12),
+        child: Row(children: [
+          Expanded(child: Text(tr('total'), style: const TextStyle(color: cMuted, fontSize: 13, fontWeight: FontWeight.w700))),
+          Text(formatMs(totalAllMs), style: valStyle),
+        ]),
+      );
+    }
+
     Widget kvRow(String label, String value) => Padding(
           padding: const EdgeInsets.symmetric(vertical: 4),
           child: Row(children: [
@@ -3122,14 +3607,12 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       );
     }
 
-    Widget powerTable(Map<String, GlobalPowerRow> power, bool includeDesktopStates) {
-      final kinds = [
-        'sleep',
-        if (includeDesktopStates || (power['hibernate']?.count ?? 0) > 0) 'hibernate',
-        'lock',
-        'reboot',
-        'shutdown',
-      ];
+    List<String> activePowerKinds(Map<String, GlobalPowerRow> power) => [
+          for (final k in const ['sleep', 'hibernate', 'lock', 'reboot', 'shutdown'])
+            if ((power[k]?.count ?? 0) > 0 || (power[k]?.durationMs ?? 0) > 0) k,
+        ];
+
+    Widget powerTable(Map<String, GlobalPowerRow> power, List<String> kinds) {
       String pName(String k) {
         switch (k) {
           case 'sleep':
@@ -3184,10 +3667,11 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
 
     Widget deviceSection(GlobalDeviceStats d, {bool showHeader = true}) {
       final isDesk = d.platform.toLowerCase() != 'android';
+      final pKinds = activePowerKinds(d.power);
       return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         if (showHeader) ...[
           Row(children: [
-            Icon(platformIcon(d.platform), size: 16, color: cMuted),
+            d.id == 'totals' ? const Icon(Icons.devices_other, size: 16, color: cMuted) : DeviceIconPrefs.iconWidget(d.id, d.platform, 16, cMuted),
             const SizedBox(width: 8),
             Expanded(child: Text(d.name, style: const TextStyle(fontWeight: FontWeight.w800, color: cPrimary))),
           ]),
@@ -3248,13 +3732,15 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
         const SizedBox(height: 2),
         if (d.focusedMs > 0 || isDesk) kvRow(tr('focused'), formatMs(d.focusedMs)),
         if (d.visibleMs > 0 || isDesk) kvRow(tr('visibleAll'), formatMs(d.visibleMs)),
-        kvRow(tr('total'), formatMs(d.totalMs)),
+        kvRow(!isDesk && d.focusedMs == 0 && d.visibleMs == 0 ? tr('screenTime') : tr('total'), formatMs(d.totalMs)),
         if (d.afkMs > 0) kvRow(tr('globalAfk'), formatMs(d.afkMs)),
-        kvRow(tr('opens'), '${d.opens}'),
-        if (d.notifs > 0 || !isDesk) kvRow(tr('notifs'), '${d.notifs}'),
-        kvRow(tr('unlocksLabel'), '${d.unlocks}'),
-        const Divider(height: 16),
-        powerTable(d.power, isDesk),
+        if (d.opens > 0) kvRow(tr('opens'), '${d.opens}'),
+        if (d.notifs > 0) kvRow(tr('notifs'), '${d.notifs}'),
+        if (d.unlocks > 0) kvRow(tr('unlocksLabel'), '${d.unlocks}'),
+        if (pKinds.isNotEmpty) ...[
+          const Divider(height: 16),
+          powerTable(d.power, pKinds),
+        ],
       ]);
     }
 
@@ -3299,6 +3785,24 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     );
   }
 
+  void _switchDataTab(int next) {
+    if (next == dataTab) {
+      final cur = _tabDragDx.value;
+      _tabDragDx.value = 0;
+      if (cur.abs() > 0.5) {
+        _tabSlideFrom = cur;
+        _tabSlideCtl.forward(from: 0);
+      }
+      return;
+    }
+    final dir = next > dataTab ? 1.0 : -1.0;
+    final cur = _tabDragDx.value;
+    _tabDragDx.value = 0;
+    _tabSlideFrom = cur + dir * (_tabViewportW > 0 ? _tabViewportW : 360.0);
+    setState(() => dataTab = next);
+    _tabSlideCtl.forward(from: 0);
+  }
+
   Widget activity(bool narrow) {
     const head = TextStyle(color: cMuted, fontWeight: FontWeight.w800);
     final hasGlobal = globalStats.isNotEmpty;
@@ -3321,7 +3825,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
         onPressed: () {
           if (tabIdx == idx) return;
           buzz(0);
-          setState(() => dataTab = idx);
+          _switchDataTab(idx);
         },
       );
     }
@@ -3338,28 +3842,23 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
                 ]),
               ));
 
-    final animatedBody = ClipRect(
-      child: AnimatedSwitcher(
-        duration: const Duration(milliseconds: 240),
-        switchInCurve: Curves.easeOutCubic,
-        switchOutCurve: Curves.easeInCubic,
-        layoutBuilder: (currentChild, previousChildren) => Stack(
-          alignment: Alignment.topCenter,
-          children: [
-            ...previousChildren,
-            if (currentChild != null) currentChild,
-          ],
-        ),
-        transitionBuilder: (child, anim) {
-          final isNew = child.key == ValueKey<int>(tabIdx);
-          final offset = isNew ? Offset(tabIdx == 1 ? 1.0 : -1.0, 0) : Offset(tabIdx == 1 ? -1.0 : 1.0, 0);
-          return SlideTransition(
-            position: Tween<Offset>(begin: offset, end: Offset.zero).animate(anim),
-            child: FadeTransition(opacity: anim, child: child),
-          );
-        },
-        child: KeyedSubtree(key: ValueKey<int>(tabIdx), child: bodyCard),
-      ),
+    final animatedBody = LayoutBuilder(
+      builder: (ctx, box) {
+        if (box.maxWidth > 0) _tabViewportW = box.maxWidth;
+        return ClipRect(
+          child: AnimatedBuilder(
+            animation: Listenable.merge([_tabDragDx, _tabSlideCtl]),
+            child: RepaintBoundary(child: bodyCard),
+            builder: (context, child) {
+              final t = _tabSlideCtl.isAnimating || _tabSlideCtl.value > 0
+                  ? Curves.easeOutCubic.transform(_tabSlideCtl.value)
+                  : 1.0;
+              final slide = _tabSlideFrom * (1.0 - t) + _tabDragDx.value;
+              return Transform.translate(offset: Offset(slide, 0), child: child);
+            },
+          ),
+        );
+      },
     );
 
     final tabRow = Row(children: [
@@ -3379,16 +3878,31 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       if (hasGlobal && narrow)
         GestureDetector(
           behavior: HitTestBehavior.translucent,
+          onHorizontalDragStart: (_) {
+            _tabSlideCtl.stop();
+            _tabSlideFrom = 0.0;
+          },
+          onHorizontalDragUpdate: (d) {
+            final maxShift = (_tabViewportW > 0 ? _tabViewportW : 360.0) * 0.45;
+            final resistsRight = dataTab == 0 && _tabDragDx.value >= 0 && d.delta.dx > 0;
+            final resistsLeft = dataTab == 1 && _tabDragDx.value <= 0 && d.delta.dx < 0;
+            final delta = (resistsRight || resistsLeft) ? d.delta.dx * 0.25 : d.delta.dx;
+            _tabDragDx.value = (_tabDragDx.value + delta).clamp(-maxShift, maxShift).toDouble();
+          },
           onHorizontalDragEnd: (d) {
             final vx = d.primaryVelocity ?? 0;
-            if (vx < -280 && dataTab == 0) {
+            final dx = _tabDragDx.value;
+            if ((dx < -48 || vx < -280) && dataTab == 0) {
               buzz(0);
-              setState(() => dataTab = 1);
-            } else if (vx > 280 && dataTab == 1) {
+              _switchDataTab(1);
+            } else if ((dx > 48 || vx > 280) && dataTab == 1) {
               buzz(0);
-              setState(() => dataTab = 0);
+              _switchDataTab(0);
+            } else {
+              _switchDataTab(dataTab);
             }
           },
+          onHorizontalDragCancel: () => _switchDataTab(dataTab),
           child: animatedBody,
         )
       else
@@ -3460,10 +3974,41 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     return (box.localToGlobal(Offset.zero) & box.size).contains(globalPos);
   }
 
+  void _updateAutoScrollCursor(Offset cursor) {
+    final origin = autoScrollOrigin;
+    if (origin == null) return;
+    final canH = tableHScroll.hasClients && tableHScroll.position.maxScrollExtent > 0;
+    final canV = !vScroll.hasClients || vScroll.position.maxScrollExtent > 0;
+    final d = cursor - origin;
+    const dz = 14.0;
+    final dx = canH && d.dx.abs() > dz ? d.dx : 0.0;
+    final dy = canV && d.dy.abs() > dz ? d.dy : 0.0;
+    final MouseCursor next;
+    if (dx == 0 && dy == 0) {
+      next = SystemMouseCursors.allScroll;
+    } else if (dx > 0 && dy > 0) {
+      next = SystemMouseCursors.resizeDownRight;
+    } else if (dx < 0 && dy > 0) {
+      next = SystemMouseCursors.resizeDownLeft;
+    } else if (dx > 0 && dy < 0) {
+      next = SystemMouseCursors.resizeUpRight;
+    } else if (dx < 0 && dy < 0) {
+      next = SystemMouseCursors.resizeUpLeft;
+    } else if (dy > 0) {
+      next = SystemMouseCursors.resizeDown;
+    } else if (dy < 0) {
+      next = SystemMouseCursors.resizeUp;
+    } else {
+      next = dx > 0 ? SystemMouseCursors.resizeRight : SystemMouseCursors.resizeLeft;
+    }
+    if (_autoScrollCursor.value != next) _autoScrollCursor.value = next;
+  }
+
   void _stopAutoScroll() {
     autoScrollTimer?.cancel();
     autoScrollTimer = null;
     if (autoScrollOrigin != null || autoScrollCursor != null) {
+      _autoScrollCursor.value = SystemMouseCursors.allScroll;
       setState(() {
         autoScrollOrigin = null;
         autoScrollCursor = null;
@@ -3474,6 +4019,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
 
   void _startAutoScroll(Offset origin) {
     autoScrollTimer?.cancel();
+    _autoScrollCursor.value = SystemMouseCursors.allScroll;
     setState(() {
       autoScrollOrigin = origin;
       autoScrollCursor = origin;
@@ -3563,6 +4109,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
               onPointerMove: (e) {
                 if (autoScrollOrigin == null) return;
                 autoScrollCursor = e.localPosition;
+                _updateAutoScrollCursor(e.localPosition);
                 if ((e.localPosition - autoScrollOrigin!).distance > 14) autoScrollMoved = true;
               },
               onPointerUp: (_) {
@@ -3571,10 +4118,37 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
               onPointerCancel: (_) {
                 if (autoScrollOrigin != null) _stopAutoScroll();
               },
-              child: MouseRegion(
-                cursor: autoScrollOrigin != null ? SystemMouseCursors.allScroll : MouseCursor.defer,
-                onHover: autoScrollOrigin == null ? null : (e) => autoScrollCursor = e.localPosition,
-                child: list,
+              child: Stack(
+                children: [
+                  ValueListenableBuilder<MouseCursor>(
+                    valueListenable: _autoScrollCursor,
+                    child: list,
+                    builder: (_, cursor, child) => MouseRegion(
+                      cursor: autoScrollOrigin != null ? cursor : MouseCursor.defer,
+                      onHover: autoScrollOrigin == null
+                          ? null
+                          : (e) {
+                              autoScrollCursor = e.localPosition;
+                              _updateAutoScrollCursor(e.localPosition);
+                            },
+                      child: child,
+                    ),
+                  ),
+                  if (autoScrollOrigin != null)
+                    Positioned(
+                      left: autoScrollOrigin!.dx - 14,
+                      top: autoScrollOrigin!.dy - 14,
+                      child: IgnorePointer(
+                        child: CustomPaint(
+                          size: const Size(28, 28),
+                          painter: _AutoScrollOriginPainter(
+                            canH: tableHScroll.hasClients && tableHScroll.position.maxScrollExtent > 0,
+                            canV: !vScroll.hasClients || vScroll.position.maxScrollExtent > 0,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
               ),
             ),
           );
@@ -3764,9 +4338,71 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
     }
   }
 
+  void _onDevIconsChanged() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> pickDeviceIcon(String deviceId, String platform) async {
+    await showDialog<void>(
+      context: context,
+      builder: (c) => AlertDialog(
+        backgroundColor: cPanel,
+        title: Text(tr('devIconTitle')),
+        content: SizedBox(
+          width: 340,
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Wrap(spacing: 8, runSpacing: 8, children: [
+              for (final e in DeviceIconPrefs.icons.entries)
+                InkWell(
+                  borderRadius: BorderRadius.circular(rSm),
+                  onTap: () {
+                    DeviceIconPrefs.setPreset(deviceId, e.key);
+                    Navigator.pop(c);
+                  },
+                  child: Container(
+                    width: 44,
+                    height: 44,
+                    decoration: BoxDecoration(
+                      color: DeviceIconPrefs.get(deviceId) == e.key ? cSoft : cBg,
+                      borderRadius: BorderRadius.circular(rSm),
+                      border: Border.all(color: DeviceIconPrefs.get(deviceId) == e.key ? cPrimary : cBorder),
+                    ),
+                    child: Icon(e.value, size: 22, color: DeviceIconPrefs.get(deviceId) == e.key ? cPrimary : cMuted),
+                  ),
+                ),
+            ]),
+            const SizedBox(height: 14),
+            Wrap(spacing: 8, runSpacing: 8, children: [
+              OutlinedButton.icon(
+                icon: const Icon(Icons.image_outlined, size: 18),
+                label: Text(tr('devPickImage')),
+                onPressed: () async {
+                  final bytes = await pickImageBytes(context, collector?.bridge);
+                  if (bytes != null) DeviceIconPrefs.setImage(deviceId, bytes);
+                  if (c.mounted) Navigator.pop(c);
+                },
+              ),
+              TextButton(
+                onPressed: () {
+                  DeviceIconPrefs.setPreset(deviceId, null);
+                  Navigator.pop(c);
+                },
+                child: Text(tr('devResetIcon')),
+              ),
+            ]),
+          ]),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c), child: Text(tr('ok'))),
+        ],
+      ),
+    );
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    DeviceIconPrefs.rev.removeListener(_onDevIconsChanged);
     rpcTimer?.cancel();
     metricsUsage.close();
     afkCtl.dispose();
@@ -3992,6 +4628,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    DeviceIconPrefs.rev.addListener(_onDevIconsChanged);
     rpcStatus = readRpcStatus();
     rpcTimer = Timer.periodic(const Duration(seconds: 2), (_) {
       final v = readRpcStatus();
@@ -4016,13 +4653,6 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
   }
 
   Future<bool> _openBrowserExtensionsTab(({String id, String name, String? exe, String url}) target) async {
-    Clipboard.setData(ClipboardData(text: target.url));
-    final setupUri = Uri.http('127.0.0.1:9095', '/ext-setup', {
-      'url': target.url,
-      'browser': target.name,
-      'dir': _extFolderPath(),
-      'lang': language.value,
-    }).toString();
     try {
       if ((Platform.isWindows || Platform.isLinux) && target.exe != null && File(target.exe!).existsSync()) {
         await Process.start(target.exe!, [target.url], mode: ProcessStartMode.detached);
@@ -4031,11 +4661,6 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
       if (Platform.isMacOS && target.name.isNotEmpty) {
         final res = await Process.run('open', ['-a', target.name, target.url]);
         if (res.exitCode == 0) return true;
-      }
-    } catch (_) {}
-    try {
-      if (await launchUrl(Uri.parse(setupUri), mode: LaunchMode.externalApplication)) {
-        return true;
       }
     } catch (_) {}
     return false;
@@ -4091,6 +4716,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                         label: Text(openLabel, overflow: TextOverflow.ellipsis),
                         onPressed: () async {
                           final ok = await _openBrowserExtensionsTab(target);
+                          if (!ok) await Clipboard.setData(ClipboardData(text: target.url));
                           if (c.mounted) {
                             setDlg(() {
                               noticeOk = ok;
@@ -4412,8 +5038,13 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
             Padding(
               padding: const EdgeInsets.only(top: 6),
               child: Row(children: [
-                Icon(d.platform.toLowerCase() == 'android' ? Icons.smartphone : Icons.computer, size: 18, color: cMuted),
-                const SizedBox(width: 8),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: tr('devIconEdit'),
+                  icon: DeviceIconPrefs.iconWidget(d.id, d.platform, 18, cMuted),
+                  onPressed: () => pickDeviceIcon(d.id, d.platform),
+                ),
+                const SizedBox(width: 4),
                 Expanded(
                   child: Text(
                     '${d.name}${d.version.isNotEmpty ? ' · v${d.version}' : ''} (${d.host}:${d.port})',
@@ -4529,6 +5160,13 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
           const Divider(height: 28),
         ],
         Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
+          IconButton(
+            tooltip: tr('devIconEdit'),
+            visualDensity: VisualDensity.compact,
+            icon: DeviceIconPrefs.iconWidget('local', Platform.operatingSystem, 22, cPrimary),
+            onPressed: () => pickDeviceIcon('local', Platform.operatingSystem),
+          ),
+          const SizedBox(width: 6),
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Text(tr('thisDevice'), style: const TextStyle(fontWeight: FontWeight.w700)),
@@ -5049,4 +5687,174 @@ String updateStatus() {
   } catch (_) {
     return '';
   }
+}
+
+class _SmoothScrollController extends ScrollController {
+  _SmoothScrollController(this.vsync);
+
+  final TickerProvider vsync;
+
+  @override
+  ScrollPosition createScrollPosition(
+    ScrollPhysics physics,
+    ScrollContext context,
+    ScrollPosition? oldPosition,
+  ) =>
+      _SmoothScrollPosition(
+        physics: physics,
+        context: context,
+        vsync: vsync,
+        initialPixels: initialScrollOffset,
+        keepScrollOffset: keepScrollOffset,
+        debugLabel: debugLabel,
+        oldPosition: oldPosition,
+      );
+}
+
+class _SmoothScrollPosition extends ScrollPositionWithSingleContext {
+  _SmoothScrollPosition({
+    required super.physics,
+    required super.context,
+    required this.vsync,
+    super.initialPixels,
+    super.keepScrollOffset,
+    super.debugLabel,
+    super.oldPosition,
+  });
+
+  final TickerProvider vsync;
+  Ticker? _wheelTicker;
+  double? _wheelTarget;
+  Duration _lastTick = Duration.zero;
+  bool _applyingWheel = false;
+
+  void _stopWheel() {
+    _wheelTicker?.stop();
+    _wheelTarget = null;
+    _lastTick = Duration.zero;
+  }
+
+  void _onWheelTick(Duration elapsed) {
+    final target = _wheelTarget;
+    if (target == null || !hasPixels) {
+      _stopWheel();
+      return;
+    }
+    final dtMs = _lastTick == Duration.zero
+        ? 16.0
+        : ((elapsed - _lastTick).inMicroseconds / 1000.0).clamp(1.0, 50.0);
+    _lastTick = elapsed;
+    final clampedTarget = target.clamp(minScrollExtent, maxScrollExtent).toDouble();
+    _wheelTarget = clampedTarget;
+    final diff = clampedTarget - pixels;
+    final double next;
+    if (diff.abs() < 0.6) {
+      next = clampedTarget;
+      _stopWheel();
+    } else {
+      final k = 1.0 - math.exp(-dtMs / 48.0);
+      next = pixels + diff * k;
+    }
+    _applyingWheel = true;
+    try {
+      jumpTo(next);
+    } finally {
+      _applyingWheel = false;
+    }
+  }
+
+  @override
+  void pointerScroll(double delta) {
+    if (delta == 0.0 || !hasPixels) return;
+    final active = _wheelTicker != null && _wheelTicker!.isActive && _wheelTarget != null;
+    final base = active ? _wheelTarget! : pixels;
+    final nextTarget = (base + delta).clamp(minScrollExtent, maxScrollExtent).toDouble();
+    if ((nextTarget - pixels).abs() < 0.5 && !active) return;
+    _wheelTarget = nextTarget;
+    _wheelTicker ??= vsync.createTicker(_onWheelTick);
+    if (!_wheelTicker!.isActive) {
+      _lastTick = Duration.zero;
+      _wheelTicker!.start();
+    }
+  }
+
+  @override
+  void jumpTo(double value) {
+    if (!_applyingWheel) _stopWheel();
+    super.jumpTo(value);
+  }
+
+  @override
+  ScrollHoldController hold(VoidCallback holdCancelCallback) {
+    _stopWheel();
+    return super.hold(holdCancelCallback);
+  }
+
+  @override
+  Drag drag(DragStartDetails details, VoidCallback dragCancelCallback) {
+    _stopWheel();
+    return super.drag(details, dragCancelCallback);
+  }
+
+  @override
+  void goBallistic(double velocity) {
+    _stopWheel();
+    super.goBallistic(velocity);
+  }
+
+  @override
+  void dispose() {
+    _wheelTicker?.dispose();
+    _wheelTicker = null;
+    super.dispose();
+  }
+}
+
+class _AutoScrollOriginPainter extends CustomPainter {
+  const _AutoScrollOriginPainter({required this.canH, required this.canV});
+
+  final bool canH;
+  final bool canV;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final c = Offset(size.width / 2, size.height / 2);
+    final r = size.width / 2 - 1;
+    canvas.drawCircle(c, r, Paint()..color = const Color(0xE01A1D21));
+    canvas.drawCircle(
+      c,
+      r,
+      Paint()
+        ..color = cPrimary.withValues(alpha: 0.85)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.4,
+    );
+    final fg = Paint()..color = cPrimary;
+    canvas.drawCircle(c, 2.2, fg);
+    void arrow(double dx, double dy) {
+      final px = -dy;
+      final py = dx;
+      final tip = Offset(c.dx + dx * (r - 2.4), c.dy + dy * (r - 2.4));
+      final base = Offset(c.dx + dx * (r - 6.6), c.dy + dy * (r - 6.6));
+      final path = Path()
+        ..moveTo(tip.dx, tip.dy)
+        ..lineTo(base.dx + px * 2.8, base.dy + py * 2.8)
+        ..lineTo(base.dx - px * 2.8, base.dy - py * 2.8)
+        ..close();
+      canvas.drawPath(path, fg);
+    }
+
+    if (canV) {
+      arrow(0, -1);
+      arrow(0, 1);
+    }
+    if (canH) {
+      arrow(-1, 0);
+      arrow(1, 0);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _AutoScrollOriginPainter oldDelegate) =>
+      oldDelegate.canH != canH || oldDelegate.canV != canV;
 }

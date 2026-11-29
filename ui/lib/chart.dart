@@ -55,8 +55,9 @@ const _detailWidth = 250.0;
 double? seriesValueAt(ResSeries s, double sec, [List<Offset>? pts]) {
   final p = pts ?? s.points;
   if (p.isEmpty) return null;
-  if (p.length == 1) return (sec - p.first.dx).abs() <= 600 ? p.first.dy : null;
-  if (sec < p.first.dx - 1e-3 || sec > p.last.dx + 1e-3) return null;
+  if (p.length == 1) return (sec - p.first.dx).abs() <= (s.isState ? 86400 : 600) ? p.first.dy : null;
+  if (sec < p.first.dx - (s.isState ? 600 : 1e-3)) return null;
+  if (sec > p.last.dx + (s.isState ? 86400 : 1e-3)) return null;
   if (sec <= p.first.dx) return p.first.dy;
   if (sec >= p.last.dx) return p.last.dy;
   final hi = ResSeries.lowerBound(p, sec);
@@ -65,6 +66,11 @@ double? seriesValueAt(ResSeries s, double sec, [List<Offset>? pts]) {
   final p0 = p[hi - 1];
   final p1 = p[hi];
   final w = p1.dx - p0.dx;
+  if (s.isState && w > 86400) {
+    if ((sec - p0.dx) <= 86400) return p0.dy;
+    if ((p1.dx - sec) <= 600) return p1.dy;
+    return null;
+  }
   final t = w <= 0 ? 0.0 : (sec - p0.dx) / w;
   return p0.dy * (1 - t) + p1.dy * t;
 }
@@ -200,6 +206,9 @@ class ActivityChart extends StatefulWidget {
     this.previous = const [],
     this.avgLine = false,
     this.compare = false,
+    this.minMaxMarks = false,
+    this.forecastLine = false,
+    this.tipAllLines = false,
     this.initFrom,
     this.initTo,
   });
@@ -223,6 +232,9 @@ class ActivityChart extends StatefulWidget {
   final List<Contrib> previous;
   final bool avgLine;
   final bool compare;
+  final bool minMaxMarks;
+  final bool forecastLine;
+  final bool tipAllLines;
   final double? initFrom;
   final double? initTo;
 
@@ -264,6 +276,7 @@ class _ActivityChartState extends State<ActivityChart> {
   int top = 60000;
   double plotW = 1;
   double plotH = 1;
+  final _ChartPaintCache _paintCache = _ChartPaintCache();
 
   double get span => vx1 - vx0;
 
@@ -786,35 +799,71 @@ class _ActivityChartState extends State<ActivityChart> {
               width: c.maxWidth,
               height: widget.height,
               child: ClipRect(
-                child: RepaintBoundary(
-                  child: ListenableBuilder(
-                    listenable: Listenable.merge([tip, lineHover, seriesFocus]),
-                    builder: (context, _) {
-                      final t = tip.value;
-                      return CustomPaint(
-                        painter: _ChartPainter(
-                          series: widget.series,
-                          focus: focusSeries,
-                          hoverSeriesId: (t != null && t.visible) ? (t.seriesId ?? lineHover.value) : lineHover.value,
-                          showTime: widget.showTime,
-                          buckets: cache,
-                          cLo: cLo,
-                          bucket: bucket,
-                          first: widget.first,
-                          total: widget.total,
-                          vx0: vx0,
-                          vx1: vx1,
-                          yBottom: 0,
-                          ySpan: top.toDouble(),
-                          hover: t != null && t.visible ? t.bucket : null,
-                          prev: widget.compare ? prevCache : const [],
-                          avg: widget.avgLine ? avgValue() : null,
-                          avgLine: widget.avgLine,
-                          compare: widget.compare,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    Positioned.fill(
+                      child: RepaintBoundary(
+                        child: ListenableBuilder(
+                          listenable: Listenable.merge([lineHover, seriesFocus]),
+                          builder: (context, _) {
+                            return CustomPaint(
+                              painter: _ChartPainter(
+                                paintCache: _paintCache,
+                                series: widget.series,
+                                focus: focusSeries,
+                                showTime: widget.showTime,
+                                buckets: cache,
+                                cLo: cLo,
+                                bucket: bucket,
+                                first: widget.first,
+                                total: widget.total,
+                                vx0: vx0,
+                                vx1: vx1,
+                                yBottom: 0,
+                                ySpan: top.toDouble(),
+                                prev: widget.compare ? prevCache : const [],
+                                avg: widget.avgLine ? avgValue() : null,
+                                avgLine: widget.avgLine,
+                                compare: widget.compare,
+                                minMaxMarks: widget.minMaxMarks,
+                                forecastLine: widget.forecastLine,
+                              ),
+                            );
+                          },
                         ),
-                      );
-                    },
-                  ),
+                      ),
+                    ),
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: RepaintBoundary(
+                          child: ListenableBuilder(
+                            listenable: Listenable.merge([tip, lineHover, seriesFocus]),
+                            builder: (context, _) {
+                              final t = tip.value;
+                              return CustomPaint(
+                                painter: _ChartHoverPainter(
+                                  paintCache: _paintCache,
+                                  series: widget.series,
+                                  focus: focusSeries,
+                                  hoverSeriesId: (t != null && t.visible) ? (t.seriesId ?? lineHover.value) : lineHover.value,
+                                  showTime: widget.showTime,
+                                  buckets: cache,
+                                  cLo: cLo,
+                                  bucket: bucket,
+                                  vx0: vx0,
+                                  vx1: vx1,
+                                  yBottom: 0,
+                                  ySpan: top.toDouble(),
+                                  hover: t != null && t.visible ? t.bucket : null,
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -979,7 +1028,8 @@ class _ActivityChartState extends State<ActivityChart> {
         final visibleRows = math.min(fs == null ? rows.length : fApps.length, 6);
         final marks = presenceIn(t.bucket);
         final maxH = math.max(120.0, screen.height - 16);
-        final height = math.min(maxH, 70.0 + math.max(1, visibleRows) * 40.0 + (fs == null ? marks.length * 190.0 : 0.0));
+        final extraLines = widget.tipAllLines ? math.min(widget.series.length, 6) * 18.0 : 0.0;
+        final height = math.min(maxH, 70.0 + math.max(1, visibleRows) * 40.0 + extraLines + (fs == null ? marks.length * 190.0 : 0.0));
         double left;
         double topPos;
         if (t.follow) {
@@ -1075,8 +1125,8 @@ class _ActivityChartState extends State<ActivityChart> {
 
   Widget _mainTip(Bucket b, _Tip t, List<MapEntry<String, List<int>>> rows, double maxH) {
     final activeSites = sitesIn(t.bucket);
-    final mm = mainMinMax();
-    final mainAvg = avgValue();
+    final fa = (t.bucket * bucket).toDouble();
+    final fb = math.min(widget.total, (t.bucket + 1) * bucket).toDouble();
     String? browserAppFor(String bId) {
       for (final e in rows) {
         if (Usage.browserIdForApp(e.key) == bId) return e.key;
@@ -1095,13 +1145,31 @@ class _ActivityChartState extends State<ActivityChart> {
           Text(rangeText(t.bucket), style: const TextStyle(color: cMuted, fontSize: 12, fontWeight: FontWeight.w700)),
           const SizedBox(height: 2),
           Text('${metricLabel(widget.metric)}: ${formatMs(b.value)}', style: const TextStyle(color: cPrimary, fontWeight: FontWeight.w900, fontSize: 15)),
-          if (mm != null)
-            Text(
-              '${tr('chartMin')}: ${formatMs(mm.min)} · ${tr('chartMax')}: ${formatMs(mm.max)}${mainAvg != null ? ' · ${tr('chartAvg')}: ${formatMs(mainAvg.round())}' : ''}',
-              style: const TextStyle(color: cMuted, fontSize: 11, fontWeight: FontWeight.w600),
-            ),
           if (widget.compare && t.bucket >= cLo && t.bucket - cLo < prevCache.length)
             Text('${tr('comparePrev')}: ${formatMs(prevCache[t.bucket - cLo])}', style: const TextStyle(color: cMuted, fontSize: 12, fontWeight: FontWeight.w700)),
+          if (widget.tipAllLines && widget.series.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            Flexible(
+              flex: 2,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 150),
+                child: ListView(
+                  shrinkWrap: true,
+                  padding: EdgeInsets.zero,
+                  children: [
+                    for (final ls in widget.series)
+                      Row(children: [
+                        Container(width: 7, height: 7, decoration: BoxDecoration(color: ls.color, shape: BoxShape.circle)),
+                        const SizedBox(width: 6),
+                        Expanded(child: Text(ls.label, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: cMuted, fontSize: 11))),
+                        const SizedBox(width: 4),
+                        Text(ls.format(ls.valueIn(fa, fb)), style: TextStyle(color: ls.color, fontSize: 11, fontWeight: FontWeight.w700)),
+                      ]),
+                  ],
+                ),
+              ),
+            ),
+          ],
           const SizedBox(height: 6),
           if (presenceIn(t.bucket).isNotEmpty)
             Flexible(
@@ -1186,7 +1254,6 @@ class _ActivityChartState extends State<ActivityChart> {
 
   Widget _seriesTip(ResSeries s, _Tip t, List<MapEntry<String, double>> apps, double a, double b, double maxH) {
     final total = s.valueIn(a, b);
-    final st = s.statsIn(vx0, vx1);
     final prevVal = widget.compare ? s.prevValueIn(a, b) : null;
     return Material(
       type: MaterialType.transparency,
@@ -1199,12 +1266,39 @@ class _ActivityChartState extends State<ActivityChart> {
             Text(rangeText(t.bucket), style: const TextStyle(color: cMuted, fontSize: 12, fontWeight: FontWeight.w700)),
             const SizedBox(height: 2),
             Text('${s.label}: ${s.format(total)}', style: TextStyle(color: s.color, fontWeight: FontWeight.w900, fontSize: 15)),
-            Text(
-              '${tr('chartMin')}: ${s.format(st.min)} · ${tr('chartMax')}: ${s.format(st.max)} · ${tr('chartAvg')}: ${s.format(st.avg)}',
-              style: const TextStyle(color: cMuted, fontSize: 11, fontWeight: FontWeight.w600),
-            ),
             if (prevVal != null)
               Text('${tr('comparePrev')}: ${s.format(prevVal)}', style: const TextStyle(color: cMuted, fontSize: 12, fontWeight: FontWeight.w700)),
+            if (widget.tipAllLines && (widget.showTime || widget.series.length > 1)) ...[
+              const SizedBox(height: 4),
+              Flexible(
+                flex: 2,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 150),
+                  child: ListView(
+                    shrinkWrap: true,
+                    padding: EdgeInsets.zero,
+                    children: [
+                      if (widget.showTime)
+                        Row(children: [
+                          Container(width: 7, height: 7, decoration: const BoxDecoration(color: cPrimary, shape: BoxShape.circle)),
+                          const SizedBox(width: 6),
+                          Expanded(child: Text(metricLabel(widget.metric), maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: cMuted, fontSize: 11))),
+                          const SizedBox(width: 4),
+                          Text(formatMs((bucketOf(t.bucket)?.value ?? 0)), style: const TextStyle(color: cPrimary, fontSize: 11, fontWeight: FontWeight.w700)),
+                        ]),
+                      for (final ls in widget.series.where((e) => e.id != s.id))
+                        Row(children: [
+                          Container(width: 7, height: 7, decoration: BoxDecoration(color: ls.color, shape: BoxShape.circle)),
+                          const SizedBox(width: 6),
+                          Expanded(child: Text(ls.label, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: cMuted, fontSize: 11))),
+                          const SizedBox(width: 4),
+                          Text(ls.format(ls.valueIn(a, b)), style: TextStyle(color: ls.color, fontSize: 11, fontWeight: FontWeight.w700)),
+                        ]),
+                    ],
+                  ),
+                ),
+              ),
+            ],
             if (apps.isNotEmpty) ...[
               const SizedBox(height: 6),
               Flexible(
@@ -1330,11 +1424,66 @@ class _ActivityChartState extends State<ActivityChart> {
   }
 }
 
+class _SeriesGeom {
+  const _SeriesGeom({
+    required this.s,
+    required this.pts,
+    required this.path,
+    required this.prevPts,
+    required this.avg,
+    required this.avgY,
+    required this.minPt,
+    required this.maxPt,
+    required this.forecastSeg,
+    required this.top,
+  });
+
+  final ResSeries s;
+  final List<Offset> pts;
+  final Path? path;
+  final List<Offset> prevPts;
+  final double avg;
+  final double avgY;
+  final ({Offset p, double v})? minPt;
+  final ({Offset p, double v})? maxPt;
+  final ({Offset a, Offset b})? forecastSeg;
+  final double top;
+}
+
+class _ChartPaintCache {
+  List<ResSeries>? series;
+  List<Bucket?>? buckets;
+  List<int>? prev;
+  double plotW = -1;
+  double plotH = -1;
+  double vx0 = -1;
+  double vx1 = -1;
+  int cLo = -1;
+  int bucket = -1;
+  DateTime? first;
+  int total = -1;
+  double ySpan = -1;
+  bool showTime = true;
+  bool avgLine = false;
+  bool compare = false;
+  bool minMaxMarks = false;
+  bool forecastLine = false;
+  double? avg;
+
+  Path? mainPath;
+  Path? mainFill;
+  List<Offset> mainPrevPts = const [];
+  ({Offset p, int v})? mainMin;
+  ({Offset p, int v})? mainMax;
+  ({Offset a, Offset b})? mainForecast;
+  final Map<String, _SeriesGeom> seriesGeoms = {};
+}
+
 class _ChartPainter extends CustomPainter {
   _ChartPainter({
+    required this.paintCache,
     required this.series,
     required this.focus,
-    required this.hoverSeriesId,
     required this.showTime,
     required this.buckets,
     required this.cLo,
@@ -1345,16 +1494,17 @@ class _ChartPainter extends CustomPainter {
     required this.vx1,
     required this.yBottom,
     required this.ySpan,
-    required this.hover,
     this.prev = const [],
     this.avg,
     this.avgLine = false,
     this.compare = false,
+    this.minMaxMarks = false,
+    this.forecastLine = false,
   });
 
+  final _ChartPaintCache paintCache;
   final List<ResSeries> series;
   final ResSeries? focus;
-  final String? hoverSeriesId;
   final bool showTime;
   final List<Bucket?> buckets;
   final int cLo;
@@ -1365,13 +1515,14 @@ class _ChartPainter extends CustomPainter {
   final double vx1;
   final double yBottom;
   final double ySpan;
-  final int? hover;
   final List<int> prev;
   final double? avg;
   final bool avgLine;
   final bool compare;
+  final bool minMaxMarks;
+  final bool forecastLine;
 
-  List<Offset> _decimateScreenPoints(List<Offset> src, double plotW) {
+  static List<Offset> _decimateScreenPoints(List<Offset> src, double plotW) {
     final maxPts = math.max(120, (plotW * 1.5).ceil());
     if (src.length <= maxPts) return src;
     final out = <Offset>[];
@@ -1404,6 +1555,31 @@ class _ChartPainter extends CustomPainter {
     }
     flush();
     return out;
+  }
+
+  static ({Offset a, Offset b})? _olsSegment(List<Offset> pts, double xEnd, double minY, double maxY) {
+    if (pts.length < 3) return null;
+    final n = pts.length.toDouble();
+    var sx = 0.0;
+    var sy = 0.0;
+    var sxx = 0.0;
+    var sxy = 0.0;
+    for (final p in pts) {
+      sx += p.dx;
+      sy += p.dy;
+      sxx += p.dx * p.dx;
+      sxy += p.dx * p.dy;
+    }
+    final den = n * sxx - sx * sx;
+    if (den.abs() < 1e-6) return null;
+    final slope = (n * sxy - sx * sy) / den;
+    final intercept = (sy - slope * sx) / n;
+    final x0 = pts.first.dx;
+    final x1 = math.max(xEnd, pts.last.dx);
+    if (x1 - x0 < 4) return null;
+    final y0 = (slope * x0 + intercept).clamp(minY, maxY).toDouble();
+    final y1 = (slope * x1 + intercept).clamp(minY, maxY).toDouble();
+    return (a: Offset(x0, y0), b: Offset(x1, y1));
   }
 
   void _drawDashedPolyline(Canvas canvas, List<Offset> pts, Paint paint) {
@@ -1440,6 +1616,215 @@ class _ChartPainter extends CustomPainter {
     }
   }
 
+  void _drawMarker(Canvas canvas, Offset p, Color color) {
+    final path = Path()
+      ..moveTo(p.dx, p.dy - 4.5)
+      ..lineTo(p.dx + 4.5, p.dy)
+      ..lineTo(p.dx, p.dy + 4.5)
+      ..lineTo(p.dx - 4.5, p.dy)
+      ..close();
+    canvas.drawPath(path, Paint()..color = cBg);
+    canvas.drawPath(
+      path,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.8
+        ..color = color,
+    );
+  }
+
+  void _ensureGeometry(double plotW, double plotH, double span) {
+    if (identical(paintCache.series, series) &&
+        identical(paintCache.buckets, buckets) &&
+        identical(paintCache.prev, prev) &&
+        paintCache.plotW == plotW &&
+        paintCache.plotH == plotH &&
+        paintCache.vx0 == vx0 &&
+        paintCache.vx1 == vx1 &&
+        paintCache.cLo == cLo &&
+        paintCache.bucket == bucket &&
+        paintCache.first == first &&
+        paintCache.total == total &&
+        paintCache.ySpan == ySpan &&
+        paintCache.showTime == showTime &&
+        paintCache.avgLine == avgLine &&
+        paintCache.compare == compare &&
+        paintCache.minMaxMarks == minMaxMarks &&
+        paintCache.forecastLine == forecastLine &&
+        paintCache.avg == avg) {
+      return;
+    }
+    paintCache
+      ..series = series
+      ..buckets = buckets
+      ..prev = prev
+      ..plotW = plotW
+      ..plotH = plotH
+      ..vx0 = vx0
+      ..vx1 = vx1
+      ..cLo = cLo
+      ..bucket = bucket
+      ..first = first
+      ..total = total
+      ..ySpan = ySpan
+      ..showTime = showTime
+      ..avgLine = avgLine
+      ..compare = compare
+      ..minMaxMarks = minMaxMarks
+      ..forecastLine = forecastLine
+      ..avg = avg
+      ..mainPath = null
+      ..mainFill = null
+      ..mainPrevPts = const []
+      ..mainMin = null
+      ..mainMax = null
+      ..mainForecast = null
+      ..seriesGeoms.clear();
+
+    double xOf(double sec) => _left + (sec - vx0) / span * plotW;
+    double yOf(double v) => _top + plotH * (1 - (v - yBottom) / ySpan);
+    double center(int i) => (i + 0.5) * bucket;
+    int valueOfInt(int i) => (i < cLo || i >= cLo + buckets.length) ? 0 : (buckets[i - cLo]?.value ?? 0);
+    final nowRelSec = (DateTime.now().millisecondsSinceEpoch / 1000.0) - (first.millisecondsSinceEpoch / 1000.0);
+
+    if (buckets.isNotEmpty && showTime) {
+      final maxI = (total / bucket).ceil() - 1;
+      final lo = ((vx0 / bucket).floor() - 1).clamp(0, maxI).toInt();
+      final hi = ((vx1 / bucket).ceil() + 1).clamp(0, maxI).toInt();
+      final pts = <Offset>[];
+      final forecastPts = <Offset>[];
+      Offset? minP;
+      var minV = 0;
+      Offset? maxP;
+      var maxV = 0;
+      for (var i = lo; i <= hi; i++) {
+        final v = valueOfInt(i);
+        final pt = Offset(xOf(center(i)), yOf(v.toDouble()));
+        pts.add(pt);
+        final c = center(i);
+        if (c >= vx0 && c <= vx1) {
+          if (c <= nowRelSec) forecastPts.add(pt);
+          if (v > 0) {
+            if (minP == null || v < minV) {
+              minV = v;
+              minP = pt;
+            }
+            if (maxP == null || v > maxV) {
+              maxV = v;
+              maxP = pt;
+            }
+          }
+        }
+      }
+      if (minP != null) paintCache.mainMin = (p: minP, v: minV);
+      if (maxP != null) paintCache.mainMax = (p: maxP, v: maxV);
+      if (forecastLine && forecastPts.length >= 3) {
+        paintCache.mainForecast = _olsSegment(forecastPts, _left + plotW, _top, _top + plotH);
+      }
+      final baseY = yOf(0);
+      if (pts.length >= 2) {
+        final path = Path()..moveTo(pts.first.dx, pts.first.dy);
+        const minY = _top;
+        final maxY = math.max(baseY, _top + plotH);
+        for (var i = 0; i < pts.length - 1; i++) {
+          final p0 = i == 0 ? pts[i] : pts[i - 1];
+          final p1 = pts[i];
+          final p2 = pts[i + 1];
+          final p3 = i + 2 < pts.length ? pts[i + 2] : p2;
+          double cy(double y) => y.clamp(minY - 200, maxY).toDouble();
+          final lowest = math.max(p1.dy, p2.dy);
+          final highest = math.min(p1.dy, p2.dy);
+          double bound(double y) => y.clamp(highest, lowest).toDouble();
+          path.cubicTo(
+            p1.dx + (p2.dx - p0.dx) / 6,
+            bound(cy(p1.dy + (p2.dy - p0.dy) / 6)),
+            p2.dx - (p3.dx - p1.dx) / 6,
+            bound(cy(p2.dy - (p3.dy - p1.dy) / 6)),
+            p2.dx,
+            p2.dy,
+          );
+        }
+        paintCache.mainPath = path;
+        paintCache.mainFill = Path.from(path)
+          ..lineTo(pts.last.dx, baseY)
+          ..lineTo(pts.first.dx, baseY)
+          ..close();
+      }
+      if (compare && prev.isNotEmpty) {
+        final rawPrev = <Offset>[];
+        for (var i = lo; i <= hi; i++) {
+          final k = i - cLo;
+          final v = k < 0 || k >= prev.length ? 0 : prev[k];
+          rawPrev.add(Offset(xOf(center(i)), yOf(v.toDouble())));
+        }
+        paintCache.mainPrevPts = _decimateScreenPoints(rawPrev, plotW);
+      }
+    }
+
+    final pad = span * 0.2;
+    final minX = vx0 - pad;
+    final maxX = vx1 + pad;
+    for (final s in series) {
+      final top = seriesScaleTop(s, vx0, vx1, includePrev: compare);
+      double sYOf(double v) => _top + plotH * (1 - (v / top).clamp(0.0, 1.0));
+      final rawPts = <Offset>[];
+      final forecastPts = <Offset>[];
+      Offset? minP;
+      var minV = double.infinity;
+      Offset? maxP;
+      var maxV = 0.0;
+      for (var i = ResSeries.lowerBound(s.points, minX); i < s.points.length; i++) {
+        final p = s.points[i];
+        if (p.dx > maxX) break;
+        final sp = Offset(xOf(p.dx), sYOf(p.dy));
+        rawPts.add(sp);
+        if (p.dx >= vx0 && p.dx <= vx1) {
+          if (p.dx <= nowRelSec) forecastPts.add(sp);
+          if (p.dy < minV) {
+            minV = p.dy;
+            minP = sp;
+          }
+          if (p.dy >= maxV) {
+            maxV = p.dy;
+            maxP = sp;
+          }
+        }
+      }
+      final decPts = _decimateScreenPoints(rawPts, plotW);
+      Path? path;
+      if (decPts.length >= 2) {
+        path = Path()..moveTo(decPts.first.dx, decPts.first.dy);
+        for (var i = 1; i < decPts.length; i++) {
+          path.lineTo(decPts[i].dx, decPts[i].dy);
+        }
+      }
+      var decPrev = const <Offset>[];
+      if (compare && s.prevPoints.isNotEmpty) {
+        final rawPrev = <Offset>[];
+        for (var i = ResSeries.lowerBound(s.prevPoints, minX); i < s.prevPoints.length; i++) {
+          final p = s.prevPoints[i];
+          if (p.dx > maxX) break;
+          rawPrev.add(Offset(xOf(p.dx), sYOf(p.dy)));
+        }
+        decPrev = _decimateScreenPoints(rawPrev, plotW);
+      }
+      final st = avgLine ? s.statsIn(vx0, vx1) : (min: 0.0, max: 0.0, avg: 0.0);
+      final forecastSeg = forecastLine && forecastPts.length >= 3 ? _olsSegment(forecastPts, _left + plotW, _top, _top + plotH) : null;
+      paintCache.seriesGeoms[s.id] = _SeriesGeom(
+        s: s,
+        pts: decPts,
+        path: path,
+        prevPts: decPrev,
+        avg: st.avg,
+        avgY: st.avg > 0 ? sYOf(st.avg).clamp(_top, _top + plotH).toDouble() : 0,
+        minPt: minP == null ? null : (p: minP, v: minV),
+        maxPt: maxP == null ? null : (p: maxP, v: maxV),
+        forecastSeg: forecastSeg,
+        top: top,
+      );
+    }
+  }
+
   @override
   void paint(Canvas canvas, Size size) {
     final plotW = size.width - _left - _right;
@@ -1447,8 +1832,8 @@ class _ChartPainter extends CustomPainter {
     final span = vx1 - vx0;
     double xOf(double sec) => _left + (sec - vx0) / span * plotW;
     double yOf(double v) => _top + plotH * (1 - (v - yBottom) / ySpan);
-    double center(int i) => (i + 0.5) * bucket;
-    double valueOf(int i) => (i < cLo || i >= cLo + buckets.length ? 0 : (buckets[i - cLo]?.value ?? 0)).toDouble();
+
+    _ensureGeometry(plotW, plotH, span);
 
     final grid = Paint()
       ..color = cBorder
@@ -1459,7 +1844,9 @@ class _ChartPainter extends CustomPainter {
       canvas.drawLine(Offset(_left, y), Offset(size.width - _right, y), grid);
       final f = focus ?? (!showTime && series.length == 1 ? series.first : null);
       final percent = f == null && !showTime && series.length > 1;
-      final shown = percent ? '${(100 * (2 - k) / 2).round()}%' : (f == null ? formatMs((yBottom + ySpan * (2 - k) / 2).round()) : (k == 2 ? f.format(0) : f.format(seriesScaleTop(f, vx0, vx1, includePrev: compare) * (2 - k) / 2)));
+      final shown = percent
+          ? '${(100 * (2 - k) / 2).round()}%'
+          : (f == null ? formatMs((yBottom + ySpan * (2 - k) / 2).round()) : (k == 2 ? f.format(0) : f.format((paintCache.seriesGeoms[f.id]?.top ?? seriesScaleTop(f, vx0, vx1, includePrev: compare)) * (2 - k) / 2)));
       final tp = TextPainter(text: TextSpan(text: shown, style: f == null ? label : TextStyle(color: f.color, fontSize: 11, fontWeight: FontWeight.w700)), textDirection: TextDirection.ltr)..layout();
       tp.paint(canvas, Offset(math.max(0.0, _left - tp.width - 6), y - tp.height / 2));
     }
@@ -1496,45 +1883,15 @@ class _ChartPainter extends CustomPainter {
     canvas.clipRect(Rect.fromLTWH(_left, 0, plotW, _top + plotH + 1));
 
     if (buckets.isNotEmpty && showTime) {
-      final maxI = (total / bucket).ceil() - 1;
-      final lo = ((vx0 / bucket).floor() - 1).clamp(0, maxI).toInt();
-      final hi = ((vx1 / bucket).ceil() + 1).clamp(0, maxI).toInt();
-      final pts = [for (var i = lo; i <= hi; i++) Offset(xOf(center(i)), yOf(valueOf(i)))];
-      final baseY = yOf(0);
-      if (pts.length >= 2) {
-        final path = Path()..moveTo(pts.first.dx, pts.first.dy);
-        const minY = _top;
-        final maxY = math.max(baseY, _top + plotH);
-        for (var i = 0; i < pts.length - 1; i++) {
-          final p0 = i == 0 ? pts[i] : pts[i - 1];
-          final p1 = pts[i];
-          final p2 = pts[i + 1];
-          final p3 = i + 2 < pts.length ? pts[i + 2] : p2;
-          double cy(double y) => y.clamp(minY - 200, maxY).toDouble();
-          final lowest = math.max(p1.dy, p2.dy);
-          final highest = math.min(p1.dy, p2.dy);
-          double bound(double y) => y.clamp(highest, lowest).toDouble();
-          path.cubicTo(
-            p1.dx + (p2.dx - p0.dx) / 6,
-            bound(cy(p1.dy + (p2.dy - p0.dy) / 6)),
-            p2.dx - (p3.dx - p1.dx) / 6,
-            bound(cy(p2.dy - (p3.dy - p1.dy) / 6)),
-            p2.dx,
-            p2.dy,
-          );
-        }
-        final fill = Path.from(path)
-          ..lineTo(pts.last.dx, baseY)
-          ..lineTo(pts.first.dx, baseY)
-          ..close();
+      if (paintCache.mainPath != null && paintCache.mainFill != null) {
         canvas.drawPath(
-          fill,
+          paintCache.mainFill!,
           Paint()
             ..shader = LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [cPrimary.withValues(alpha: 0.28 * fade), cPrimary.withValues(alpha: 0)])
                 .createShader(Rect.fromLTWH(_left, _top, plotW, plotH)),
         );
         canvas.drawPath(
-          path,
+          paintCache.mainPath!,
           Paint()
             ..style = PaintingStyle.stroke
             ..strokeWidth = 2.2
@@ -1542,21 +1899,38 @@ class _ChartPainter extends CustomPainter {
             ..color = cPrimary.withValues(alpha: fade),
         );
       }
-      if (compare && prev.isNotEmpty && !dim) {
-        final prevPts = <Offset>[];
-        for (var i = lo; i <= hi; i++) {
-          final k = i - cLo;
-          final v = k < 0 || k >= prev.length ? 0 : prev[k];
-          prevPts.add(Offset(xOf(center(i)), yOf(v.toDouble())));
-        }
+      if (compare && paintCache.mainPrevPts.length >= 2 && !dim) {
         _drawDashedPolyline(
           canvas,
-          _decimateScreenPoints(prevPts, plotW),
+          paintCache.mainPrevPts,
           Paint()
             ..style = PaintingStyle.stroke
             ..strokeWidth = 1.6
             ..color = cMuted.withValues(alpha: 0.85),
         );
+      }
+      if (forecastLine && paintCache.mainForecast != null && !dim) {
+        final f = paintCache.mainForecast!;
+        _drawDashedPolyline(
+          canvas,
+          [f.a, f.b],
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.6
+            ..color = cOk.withValues(alpha: 0.85),
+        );
+      }
+      if (minMaxMarks && !dim) {
+        if (paintCache.mainMax != null) {
+          final mx = paintCache.mainMax!;
+          _drawMarker(canvas, mx.p, cPrimary);
+          badges.add((y: mx.p.dy, color: cPrimary, text: '${tr('chartMax')}: ${formatMs(mx.v)}'));
+        }
+        if (paintCache.mainMin != null) {
+          final mn = paintCache.mainMin!;
+          _drawMarker(canvas, mn.p, cPrimary);
+          badges.add((y: mn.p.dy, color: cPrimary, text: '${tr('chartMin')}: ${formatMs(mn.v)}'));
+        }
       }
       if (avg != null && !dim) {
         final y = yOf(avg!).clamp(_top, _top + plotH).toDouble();
@@ -1570,35 +1944,11 @@ class _ChartPainter extends CustomPainter {
       }
     }
 
-    final activeDotSeries = focus ??
-        (hoverSeriesId != null ? series.cast<ResSeries?>().firstWhere((s) => s!.id == hoverSeriesId, orElse: () => null) : null) ??
-        (!showTime && series.isNotEmpty ? series.first : null);
-
-    paintSeries(canvas, plotW, plotH, span, activeDotSeries, badges);
-
-    if (hover != null && activeDotSeries == null && showTime && !dim) {
-      final p = Offset(xOf(center(hover!)), yOf(valueOf(hover!)));
-      canvas.drawLine(
-        Offset(p.dx, _top),
-        Offset(p.dx, _top + plotH),
-        Paint()
-          ..color = cPrimary.withValues(alpha: 0.35)
-          ..strokeWidth = 1,
-      );
-      canvas.drawCircle(p, 5, Paint()..color = cBg);
-      canvas.drawCircle(
-        p,
-        5,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 2.2
-          ..color = cPrimary,
-      );
-    }
+    paintSeries(canvas, plotW, badges);
 
     if (badges.isNotEmpty) {
       badges.sort((a, b) => a.y.compareTo(b.y));
-      final maxBadges = badges.length > 6 ? 6 : badges.length;
+      final maxBadges = badges.length > 14 ? 14 : badges.length;
       final placed = <({double top, double width, double height, Color color, TextPainter tp})>[];
       var lastBottom = _top + 1;
       for (var i = 0; i < maxBadges; i++) {
@@ -1616,15 +1966,20 @@ class _ChartPainter extends CustomPainter {
         lastBottom = yTop + boxH;
         placed.add((top: yTop, width: boxW, height: boxH, color: b.color, tp: tp));
       }
-      final fillPaint = Paint()..color = cBg;
+      final haloPaint = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 3.2
+        ..color = const Color(0xD90E1013);
+      final fillPaint = Paint()..color = const Color(0xF514171A);
       final borderPaint = Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.2;
+        ..strokeWidth = 1.4;
       for (final p in placed) {
         final rect = Rect.fromLTWH(_left + plotW - p.width - 6, p.top, p.width, p.height);
         final rr = RRect.fromRectAndRadius(rect, const Radius.circular(6));
+        canvas.drawRRect(rr, haloPaint);
         canvas.drawRRect(rr, fillPaint);
-        borderPaint.color = p.color.withValues(alpha: 0.9);
+        borderPaint.color = p.color.withValues(alpha: 0.95);
         canvas.drawRRect(rr, borderPaint);
         p.tp.paint(canvas, Offset(rect.left + 6, rect.top + 3));
       }
@@ -1633,114 +1988,74 @@ class _ChartPainter extends CustomPainter {
     canvas.restore();
   }
 
-  void paintSeries(Canvas canvas, double plotW, double plotH, double span, ResSeries? activeDotSeries, List<({double y, Color color, String text})> badges) {
+  void paintSeries(Canvas canvas, double plotW, List<({double y, Color color, String text})> badges) {
     if (series.isEmpty) return;
-    double xOf(double sec) => _left + (sec - vx0) / span * plotW;
     final ordered = [for (final s in series) if (s.id != focus?.id) s, if (focus != null) focus!];
-    final hoverSec = hover == null ? null : (hover! + 0.5) * bucket;
-    final targetX = hoverSec == null ? null : xOf(hoverSec);
-    if (targetX != null && activeDotSeries != null) {
-      canvas.drawLine(
-        Offset(targetX, _top),
-        Offset(targetX, _top + plotH),
-        Paint()
-          ..color = activeDotSeries.color.withValues(alpha: 0.35)
-          ..strokeWidth = 1,
-      );
-    }
-    final pad = span * 0.2;
-    final minX = vx0 - pad;
-    final maxX = vx1 + pad;
     final linePaint = Paint()
       ..style = PaintingStyle.stroke
       ..strokeJoin = StrokeJoin.round
       ..strokeCap = StrokeCap.round;
-    ({Offset c, Color color, double r, double stroke})? activeDot;
     for (final s in ordered) {
+      final geom = paintCache.seriesGeoms[s.id];
+      if (geom == null || geom.pts.isEmpty) continue;
       final isFocus = focus != null && s.id == focus!.id;
-      final top = seriesScaleTop(s, vx0, vx1, includePrev: compare);
-      double yOf(double v) => _top + plotH * (1 - (v / top).clamp(0.0, 1.0));
-      final rawPts = <Offset>[];
-      for (var i = ResSeries.lowerBound(s.points, minX); i < s.points.length; i++) {
-        final p = s.points[i];
-        if (p.dx > maxX) break;
-        rawPts.add(Offset(xOf(p.dx), yOf(p.dy)));
-      }
-      if (rawPts.isEmpty) continue;
-      final pts = _decimateScreenPoints(rawPts, plotW);
       final alpha = focus == null ? 0.95 : (isFocus ? 1.0 : 0.28);
       final width = focus == null ? 2.0 : (isFocus ? 3.4 : 1.5);
       final color = s.color.withValues(alpha: alpha);
-      if (pts.length == 1) {
-        canvas.drawCircle(pts.first, width + 1, Paint()..color = color);
-      } else {
-        final path = Path()..moveTo(pts.first.dx, pts.first.dy);
-        for (var i = 1; i < pts.length; i++) {
-          path.lineTo(pts[i].dx, pts[i].dy);
-        }
+      if (geom.pts.length == 1) {
+        canvas.drawCircle(geom.pts.first, width + 1, Paint()..color = color);
+      } else if (geom.path != null) {
         linePaint
           ..strokeWidth = width
           ..color = color;
-        canvas.drawPath(path, linePaint);
+        canvas.drawPath(geom.path!, linePaint);
       }
-      if (compare && s.prevPoints.isNotEmpty && (focus == null || isFocus)) {
-        final rawPrev = <Offset>[];
-        for (var i = ResSeries.lowerBound(s.prevPoints, minX); i < s.prevPoints.length; i++) {
-          final p = s.prevPoints[i];
-          if (p.dx > maxX) break;
-          rawPrev.add(Offset(xOf(p.dx), yOf(p.dy)));
-        }
-        if (rawPrev.length >= 2) {
-          _drawDashedPolyline(
-            canvas,
-            _decimateScreenPoints(rawPrev, plotW),
-            Paint()
-              ..style = PaintingStyle.stroke
-              ..strokeWidth = isFocus ? 2.0 : 1.4
-              ..color = s.color.withValues(alpha: isFocus ? 0.72 : 0.45),
-          );
-        }
+      if (compare && geom.prevPts.length >= 2 && (focus == null || isFocus)) {
+        _drawDashedPolyline(
+          canvas,
+          geom.prevPts,
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = isFocus ? 2.0 : 1.4
+            ..color = s.color.withValues(alpha: isFocus ? 0.72 : 0.45),
+        );
       }
-      if (avgLine && (focus == null || isFocus)) {
-        final st = s.statsIn(vx0, vx1);
-        if (st.avg > 0) {
-          final y = yOf(st.avg).clamp(_top, _top + plotH).toDouble();
-          final avgPaint = Paint()
-            ..strokeWidth = 1.1
-            ..color = s.color.withValues(alpha: isFocus ? 0.9 : 0.55);
-          for (var x = _left; x < _left + plotW; x += 10) {
-            canvas.drawLine(Offset(x, y), Offset(math.min(x + 5, _left + plotW), y), avgPaint);
-          }
-          final showSolo = !showTime && series.length == 1;
-          badges.add((
-            y: y,
-            color: s.color,
-            text: showSolo || isFocus ? '${tr('chartAvg')}: ${s.format(st.avg)}' : '${s.label}: ${s.format(st.avg)}',
-          ));
+      if (forecastLine && geom.forecastSeg != null && (focus == null || isFocus)) {
+        final f = geom.forecastSeg!;
+        _drawDashedPolyline(
+          canvas,
+          [f.a, f.b],
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = isFocus ? 1.8 : 1.2
+            ..color = s.color.withValues(alpha: isFocus ? 0.85 : 0.5),
+        );
+      }
+      if (minMaxMarks && (focus == null || isFocus)) {
+        final showBadge = isFocus || (!showTime && series.length == 1);
+        if (geom.maxPt != null) {
+          _drawMarker(canvas, geom.maxPt!.p, s.color);
+          if (showBadge) badges.add((y: geom.maxPt!.p.dy, color: s.color, text: '${tr('chartMax')}: ${s.format(geom.maxPt!.v)}'));
+        }
+        if (geom.minPt != null) {
+          _drawMarker(canvas, geom.minPt!.p, s.color);
+          if (showBadge) badges.add((y: geom.minPt!.p.dy, color: s.color, text: '${tr('chartMin')}: ${s.format(geom.minPt!.v)}'));
         }
       }
-      if (hoverSec != null && targetX != null && activeDotSeries != null && s.id == activeDotSeries.id) {
-        final v = seriesValueAt(s, hoverSec);
-        if (v != null && (s.points.length > 1 || (hoverSec - s.points.first.dx).abs() <= math.max(bucket * 0.6, 600))) {
-          activeDot = (
-            c: Offset(targetX, yOf(v)),
-            color: s.color,
-            r: 5.0,
-            stroke: 2.2,
-          );
+      if (avgLine && geom.avg > 0 && (focus == null || isFocus)) {
+        final avgPaint = Paint()
+          ..strokeWidth = 1.1
+          ..color = s.color.withValues(alpha: isFocus ? 0.9 : 0.55);
+        for (var x = _left; x < _left + plotW; x += 10) {
+          canvas.drawLine(Offset(x, geom.avgY), Offset(math.min(x + 5, _left + plotW), geom.avgY), avgPaint);
         }
+        final showSolo = !showTime && series.length == 1;
+        badges.add((
+          y: geom.avgY,
+          color: s.color,
+          text: showSolo || isFocus ? '${tr('chartAvg')}: ${s.format(geom.avg)}' : '${s.label}: ${s.format(geom.avg)}',
+        ));
       }
-    }
-    if (activeDot != null) {
-      canvas.drawCircle(activeDot.c, activeDot.r, Paint()..color = cBg);
-      canvas.drawCircle(
-        activeDot.c,
-        activeDot.r,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = activeDot.stroke
-          ..color = activeDot.color,
-      );
     }
   }
 
@@ -1748,7 +2063,6 @@ class _ChartPainter extends CustomPainter {
   bool shouldRepaint(covariant _ChartPainter old) {
     return !identical(series, old.series) ||
         focus?.id != old.focus?.id ||
-        hoverSeriesId != old.hoverSeriesId ||
         showTime != old.showTime ||
         !identical(buckets, old.buckets) ||
         cLo != old.cLo ||
@@ -1759,10 +2073,124 @@ class _ChartPainter extends CustomPainter {
         vx1 != old.vx1 ||
         yBottom != old.yBottom ||
         ySpan != old.ySpan ||
-        hover != old.hover ||
         !identical(prev, old.prev) ||
         avg != old.avg ||
         avgLine != old.avgLine ||
-        compare != old.compare;
+        compare != old.compare ||
+        minMaxMarks != old.minMaxMarks ||
+        forecastLine != old.forecastLine;
+  }
+}
+
+class _ChartHoverPainter extends CustomPainter {
+  _ChartHoverPainter({
+    required this.paintCache,
+    required this.series,
+    required this.focus,
+    required this.hoverSeriesId,
+    required this.showTime,
+    required this.buckets,
+    required this.cLo,
+    required this.bucket,
+    required this.vx0,
+    required this.vx1,
+    required this.yBottom,
+    required this.ySpan,
+    required this.hover,
+  });
+
+  final _ChartPaintCache paintCache;
+  final List<ResSeries> series;
+  final ResSeries? focus;
+  final String? hoverSeriesId;
+  final bool showTime;
+  final List<Bucket?> buckets;
+  final int cLo;
+  final int bucket;
+  final double vx0;
+  final double vx1;
+  final double yBottom;
+  final double ySpan;
+  final int? hover;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (hover == null) return;
+    final plotW = size.width - _left - _right;
+    final plotH = size.height - _top - _bottom;
+    final span = vx1 - vx0;
+    if (plotW <= 0 || plotH <= 0 || span <= 0) return;
+    double xOf(double sec) => _left + (sec - vx0) / span * plotW;
+    double yOf(double v) => _top + plotH * (1 - (v - yBottom) / ySpan);
+    double center(int i) => (i + 0.5) * bucket;
+    double valueOf(int i) => (i < cLo || i >= cLo + buckets.length ? 0 : (buckets[i - cLo]?.value ?? 0)).toDouble();
+
+    final activeDotSeries = focus ??
+        (hoverSeriesId != null ? series.cast<ResSeries?>().firstWhere((s) => s!.id == hoverSeriesId, orElse: () => null) : null) ??
+        (!showTime && series.isNotEmpty ? series.first : null);
+
+    canvas.save();
+    canvas.clipRect(Rect.fromLTWH(_left, 0, plotW, _top + plotH + 1));
+
+    if (activeDotSeries == null && showTime && focus == null) {
+      final p = Offset(xOf(center(hover!)), yOf(valueOf(hover!)));
+      canvas.drawLine(
+        Offset(p.dx, _top),
+        Offset(p.dx, _top + plotH),
+        Paint()
+          ..color = cPrimary.withValues(alpha: 0.35)
+          ..strokeWidth = 1,
+      );
+      canvas.drawCircle(p, 5, Paint()..color = cBg);
+      canvas.drawCircle(
+        p,
+        5,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.2
+          ..color = cPrimary,
+      );
+    } else if (activeDotSeries != null) {
+      final hoverSec = center(hover!);
+      final targetX = xOf(hoverSec);
+      canvas.drawLine(
+        Offset(targetX, _top),
+        Offset(targetX, _top + plotH),
+        Paint()
+          ..color = activeDotSeries.color.withValues(alpha: 0.35)
+          ..strokeWidth = 1,
+      );
+      final geom = paintCache.seriesGeoms[activeDotSeries.id];
+      final top = geom?.top ?? seriesScaleTop(activeDotSeries, vx0, vx1);
+      final v = seriesValueAt(activeDotSeries, hoverSec);
+      if (v != null && (activeDotSeries.points.length > 1 || (hoverSec - activeDotSeries.points.first.dx).abs() <= math.max(bucket * 0.6, activeDotSeries.isState ? 86400 : 600))) {
+        final y = (_top + plotH * (1 - (v / top).clamp(0.0, 1.0))).toDouble();
+        final c = Offset(targetX, y);
+        canvas.drawCircle(c, 5, Paint()..color = cBg);
+        canvas.drawCircle(
+          c,
+          5,
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 2.2
+            ..color = activeDotSeries.color,
+        );
+      }
+    }
+
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _ChartHoverPainter old) {
+    return hover != old.hover ||
+        hoverSeriesId != old.hoverSeriesId ||
+        focus?.id != old.focus?.id ||
+        showTime != old.showTime ||
+        vx0 != old.vx0 ||
+        vx1 != old.vx1 ||
+        ySpan != old.ySpan ||
+        bucket != old.bucket ||
+        !identical(series, old.series);
   }
 }

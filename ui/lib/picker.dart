@@ -39,16 +39,11 @@ class AppPicker extends StatelessWidget {
 
   Future<void> open(BuildContext context) async {
     if (Platform.isAndroid) {
-      final picked = await showModalBottomSheet<List<String?>>(
+      final picked = await showDragSheet<List<String?>>(
         context: context,
-        isScrollControlled: true,
-        backgroundColor: cBg,
-        shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(rLg))),
-        builder: (c) => SafeArea(
-          child: Padding(
-            padding: EdgeInsets.only(bottom: MediaQuery.of(c).viewInsets.bottom),
-            child: SizedBox(height: MediaQuery.of(c).size.height * 0.65, child: _PopupBody(items: items, value: value)),
-          ),
+        builder: (c) => Padding(
+          padding: EdgeInsets.only(bottom: MediaQuery.of(c).viewInsets.bottom),
+          child: SizedBox(height: MediaQuery.of(c).size.height * 0.65, child: _PopupBody(items: items, value: value)),
         ),
       );
       if (picked != null) onChanged(picked.first);

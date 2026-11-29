@@ -15,6 +15,10 @@ class ViewPrefs {
   static int maxSec = 0;
   static bool avgLine = false;
   static bool compare = false;
+  static bool minMaxMarks = false;
+  static bool forecastLine = false;
+  static bool mergeDevices = true;
+  static bool tipAllLines = Platform.isAndroid;
   static String androidControls = 'gestures';
 
   static void load() {
@@ -31,25 +35,141 @@ class ViewPrefs {
         if (k == 'maxsec') maxSec = (int.tryParse(v) ?? 0).clamp(0, maxDuration).toInt();
         if (k == 'avg') avgLine = v == '1';
         if (k == 'compare') compare = v == '1';
+        if (k == 'minmax') minMaxMarks = v == '1';
+        if (k == 'forecast') forecastLine = v == '1';
+        if (k == 'mergedev') mergeDevices = v != '0';
+        if (k == 'tipall') tipAllLines = v == '1';
         if (k == 'controls' && (v == 'gestures' || v == 'buttons')) androidControls = v;
       }
     } catch (_) {}
   }
 
-  static void update({bool? real, int? sec, int? max, bool? avg, bool? cmp, String? controls}) {
+  static void update({
+    bool? real,
+    int? sec,
+    int? max,
+    bool? avg,
+    bool? cmp,
+    bool? minMax,
+    bool? forecast,
+    bool? mergeDev,
+    bool? tipAll,
+    String? controls,
+  }) {
     realFocus = real ?? realFocus;
     minSec = sec ?? minSec;
     maxSec = max ?? maxSec;
     avgLine = avg ?? avgLine;
     compare = cmp ?? compare;
+    minMaxMarks = minMax ?? minMaxMarks;
+    forecastLine = forecast ?? forecastLine;
+    mergeDevices = mergeDev ?? mergeDevices;
+    tipAllLines = tipAll ?? tipAllLines;
     if (controls == 'gestures' || controls == 'buttons') androidControls = controls!;
     try {
       Directory(dataDir()).createSync(recursive: true);
       File(_path('view')).writeAsStringSync(
-        'realfocus=${realFocus ? 1 : 0}\nminsec=$minSec\nmaxsec=$maxSec\navg=${avgLine ? 1 : 0}\ncompare=${compare ? 1 : 0}\ncontrols=$androidControls\n',
+        'realfocus=${realFocus ? 1 : 0}\nminsec=$minSec\nmaxsec=$maxSec\navg=${avgLine ? 1 : 0}\ncompare=${compare ? 1 : 0}\nminmax=${minMaxMarks ? 1 : 0}\nforecast=${forecastLine ? 1 : 0}\nmergedev=${mergeDevices ? 1 : 0}\ntipall=${tipAllLines ? 1 : 0}\ncontrols=$androidControls\n',
       );
     } catch (_) {}
     rev.value++;
+  }
+}
+
+class DeviceIconPrefs {
+  static final ValueNotifier<int> rev = ValueNotifier(0);
+  static final Map<String, String> _icons = {};
+
+  static const icons = <String, IconData>{
+    'phone': Icons.smartphone,
+    'laptop': Icons.laptop_mac,
+    'desktop': Icons.desktop_windows,
+    'tablet': Icons.tablet_mac,
+    'watch': Icons.watch,
+    'tv': Icons.tv,
+    'server': Icons.dns_outlined,
+  };
+
+  static File get _file => File(_path('devicons.json'));
+
+  static String _safeKey(String deviceId) => deviceId.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+
+  static File imageFile(String deviceId) => File(_path('devimg${Platform.pathSeparator}${_safeKey(deviceId)}'));
+
+  static void load() {
+    try {
+      if (!_file.existsSync()) return;
+      final raw = jsonDecode(_file.readAsStringSync());
+      if (raw is Map) {
+        _icons.clear();
+        raw.forEach((k, v) {
+          if (k is String && v is String) _icons[k] = v;
+        });
+      }
+    } catch (_) {}
+  }
+
+  static void _save() {
+    try {
+      Directory(dataDir()).createSync(recursive: true);
+      _file.writeAsStringSync(jsonEncode(_icons));
+    } catch (_) {}
+    rev.value++;
+  }
+
+  static String? get(String deviceId) => _icons[deviceId];
+
+  static void setPreset(String deviceId, String? preset) {
+    if (preset == null || preset.isEmpty) {
+      _icons.remove(deviceId);
+    } else {
+      _icons[deviceId] = preset;
+    }
+    _save();
+  }
+
+  static void setImage(String deviceId, Uint8List bytes) {
+    try {
+      Directory(_path('devimg')).createSync(recursive: true);
+      imageFile(deviceId).writeAsBytesSync(bytes);
+      imageCache.clear();
+      imageCache.clearLiveImages();
+      _icons[deviceId] = 'img';
+      _save();
+    } catch (_) {}
+  }
+
+  static IconData defaultIconFor(String platform) {
+    switch (platform.toLowerCase()) {
+      case 'android':
+      case 'ios':
+        return Icons.smartphone;
+      case 'macos':
+        return Icons.laptop_mac;
+      default:
+        return Icons.desktop_windows;
+    }
+  }
+
+  static Widget iconWidget(String deviceId, String platform, double size, Color color) {
+    final v = _icons[deviceId];
+    if (v == 'img') {
+      final f = imageFile(deviceId);
+      if (f.existsSync()) {
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(size / 4),
+          child: Image.file(
+            f,
+            width: size,
+            height: size,
+            fit: BoxFit.cover,
+            cacheWidth: (size * 3).round(),
+            errorBuilder: (c, e, s) => Icon(defaultIconFor(platform), size: size, color: color),
+          ),
+        );
+      }
+    }
+    return Icon(icons[v] ?? defaultIconFor(platform), size: size, color: color);
   }
 }
 

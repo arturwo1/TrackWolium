@@ -51,10 +51,7 @@ if "ApiService" not in text:
         '        <service android:name=".ApiService" android:exported="false" android:foregroundServiceType="specialUse">\n'
         '            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="local_loopback_api"/>\n'
         "        </service>\n"
-        '        <service android:name=".P2pService" android:exported="false" android:foregroundServiceType="specialUse">\n'
-        '            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="lan_p2p_sync"/>\n'
-        "        </service>\n"
-        '        <service android:name=".BrowserService" android:exported="false" android:label="Wolium" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">\n'
+        '        <service android:name=".BrowserService" android:exported="false" android:label="@string/wolium_a11y_label" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">\n'
         '            <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>\n'
         '            <meta-data android:name="android.accessibilityservice" android:resource="@xml/browser_service"/>\n'
         "        </service>\n"
@@ -71,13 +68,33 @@ xml_dir.mkdir(parents=True, exist_ok=True)
     '<?xml version="1.0" encoding="utf-8"?>\n<paths>\n    <cache-path name="cache" path="."/>\n</paths>\n',
     encoding="utf-8",
 )
+def xml_escape(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\\", "\\\\").replace("'", "\\'").replace('"', '\\"')
+
+
+translations = {f.stem: json.loads(f.read_text(encoding="utf-8")) for f in sorted((repo / "i18n" / "translations").glob("*.json"))}
+for code, data in translations.items():
+    ui = data.get("ui", {})
+    folder = "values" if code == "en" else "values-" + code
+    res_dir = main_dir / "res" / folder
+    res_dir.mkdir(parents=True, exist_ok=True)
+    label = ui.get("a11yLabel", translations["en"]["ui"]["a11yLabel"])
+    desc = ui.get("a11yDesc", translations["en"]["ui"]["a11yDesc"])
+    (res_dir / "wolium_a11y.xml").write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
+        f'    <string name="wolium_a11y_label">{xml_escape(label)}</string>\n'
+        f'    <string name="wolium_a11y_desc">{xml_escape(desc)}</string>\n'
+        "</resources>\n",
+        encoding="utf-8",
+    )
+
 (xml_dir / "browser_service.xml").write_text((here / "android" / "browser_service.xml").read_text(encoding="utf-8"), encoding="utf-8")
 
 kt = next(main_dir.glob("kotlin/**/MainActivity.kt"))
 package = re.search(r"^package\s+(\S+)", kt.read_text(encoding="utf-8"), re.M).group(1)
 kt.write_text((here / "android" / "MainActivity.kt.tpl").read_text(encoding="utf-8").replace("__PACKAGE__", package), encoding="utf-8")
 (kt.parent / "ApiService.kt").write_text((here / "android" / "ApiService.kt.tpl").read_text(encoding="utf-8").replace("__PACKAGE__", package), encoding="utf-8")
-(kt.parent / "P2pService.kt").write_text((here / "android" / "P2pService.kt.tpl").read_text(encoding="utf-8").replace("__PACKAGE__", package), encoding="utf-8")
+(kt.parent / "P2pStore.kt").write_text((here / "android" / "P2pStore.kt.tpl").read_text(encoding="utf-8").replace("__PACKAGE__", package), encoding="utf-8")
 (kt.parent / "SyncWorker.kt").write_text((here / "android" / "SyncWorker.kt.tpl").read_text(encoding="utf-8").replace("__PACKAGE__", package), encoding="utf-8")
 (kt.parent / "BrowserService.kt").write_text((here / "android" / "BrowserService.kt.tpl").read_text(encoding="utf-8").replace("__PACKAGE__", package), encoding="utf-8")
 

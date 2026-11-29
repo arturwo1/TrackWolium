@@ -2,6 +2,9 @@ const api = globalThis.browser ?? globalThis.chrome;
 const ENDPOINT = "http://127.0.0.1:9095/v1/browser";
 const PING_URL = "http://127.0.0.1:9095/v1/browser/top?days=1&limit=1";
 const SESSION_KEY = "woliumSessionState";
+const PENDING_KEY = "woliumPendingQueue";
+const MAX_CHUNK_MS = 120000;
+const MAX_QUEUE_LEN = 500;
 
 let state = {
   activeDomain: "",
@@ -15,6 +18,7 @@ let state = {
   lastError: "",
 };
 
+let pendingQueue = [];
 let loadPromise = null;
 let opQueue = Promise.resolve();
 
@@ -45,7 +49,7 @@ function storageSet(area, obj) {
 function ensureLoaded() {
   if (!loadPromise) {
     loadPromise = (async () => {
-      const localRes = await storageGet(api.storage.local, { paused: false });
+      const localRes = await storageGet(api.storage.local, { paused: false, [PENDING_KEY]: [] });
       const sessRes = await storageGet(sessionStore(), { [SESSION_KEY]: null });
       const saved = sessRes && sessRes[SESSION_KEY];
       if (saved && typeof saved === "object") {
@@ -59,6 +63,11 @@ function ensureLoaded() {
         state.lastError = typeof saved.lastError === "string" ? saved.lastError : "";
       }
       state.paused = Boolean(localRes && localRes.paused);
+      if (Array.isArray(localRes && localRes[PENDING_KEY])) {
+        pendingQueue = localRes[PENDING_KEY].filter(
+          (x) => x && typeof x === "object" && typeof x.domain === "string" && x.domain && Number(x.ms) > 0
+        ).slice(-MAX_QUEUE_LEN);
+      }
     })();
   }
   return loadPromise;
@@ -76,6 +85,12 @@ function persistState() {
       connected: state.connected,
       lastError: state.lastError,
     },
+  });
+}
+
+function persistQueue() {
+  return storageSet(api.storage.local, {
+    [PENDING_KEY]: pendingQueue.slice(-MAX_QUEUE_LEN),
   });
 }
 
@@ -147,33 +162,91 @@ function cleanTitle(rawTitle, domain = "", url = "") {
   return t;
 }
 
-async function postUsage(domain, title, url, ms) {
-  if (!domain || ms < 1) return;
-  const clamped = Math.min(Math.round(ms), 120000);
+function enqueueUsage(domain, title, url, ms) {
+  if (!domain) return;
+  let rem = Math.round(ms);
+  if (rem < 1) return;
+  const browser = detectBrowser();
+  const cleanT = title || "";
+  const cleanU = url || "";
+  while (rem > 0) {
+    const part = Math.min(rem, MAX_CHUNK_MS);
+    rem -= part;
+    const last = pendingQueue.length > 0 ? pendingQueue[pendingQueue.length - 1] : null;
+    if (
+      last &&
+      last.browser === browser &&
+      last.domain === domain &&
+      last.url === cleanU &&
+      last.title === cleanT &&
+      last.ms + part <= MAX_CHUNK_MS
+    ) {
+      last.ms += part;
+    } else {
+      pendingQueue.push({ browser, domain, title: cleanT, url: cleanU, ms: part });
+      if (pendingQueue.length > MAX_QUEUE_LEN) {
+        pendingQueue.shift();
+      }
+    }
+  }
+}
+
+async function sendItem(item) {
   try {
     const res = await fetch(ENDPOINT, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        browser: detectBrowser(),
-        domain,
-        title: title || "",
-        url: url || "",
-        ms: clamped,
+        browser: item.browser || detectBrowser(),
+        domain: item.domain,
+        title: item.title || "",
+        url: item.url || "",
+        ms: Math.min(Math.max(1, Math.round(item.ms)), MAX_CHUNK_MS),
       }),
     });
-    state.connected = res.ok;
-    state.lastError = res.ok ? "" : `HTTP ${res.status}`;
+    if (res.ok) {
+      state.connected = true;
+      state.lastError = "";
+      return "ok";
+    }
+    state.connected = res.status !== 0;
+    state.lastError = `HTTP ${res.status}`;
+    return res.status === 400 ? "drop" : "retry";
   } catch (err) {
     state.connected = false;
     state.lastError = String(err && err.message ? err.message : "offline");
+    return "retry";
   }
+}
+
+async function drainQueue() {
+  if (!pendingQueue.length) return;
+  let dirty = false;
+  while (pendingQueue.length > 0) {
+    const outcome = await sendItem(pendingQueue[0]);
+    if (outcome === "ok" || outcome === "drop") {
+      pendingQueue.shift();
+      dirty = true;
+    } else {
+      break;
+    }
+  }
+  if (dirty || pendingQueue.length > 0) {
+    await persistQueue();
+  }
+}
+
+async function postUsage(domain, title, url, ms) {
+  enqueueUsage(domain, title, url, ms);
+  await persistQueue();
+  await drainQueue();
 }
 
 async function flush() {
   const now = Date.now();
   if (state.paused || !state.windowFocused || state.userIdle || !state.activeDomain || !state.activeSince) {
     state.activeSince = state.paused || !state.windowFocused || state.userIdle ? 0 : (state.activeDomain ? now : 0);
+    await drainQueue();
     await persistState();
     return;
   }
@@ -181,12 +254,33 @@ async function flush() {
   state.activeSince = now;
   if (delta >= 500) {
     await postUsage(state.activeDomain, state.activeTitle, state.activeUrl, delta);
+  } else {
+    await drainQueue();
   }
   await persistState();
 }
 
+async function syncWindowFocus() {
+  if (!api.windows || !api.windows.getLastFocused) return;
+  try {
+    const win = await new Promise((resolve) => {
+      try {
+        api.windows.getLastFocused({}, (w) => resolve(w || null));
+      } catch {
+        resolve(null);
+      }
+    });
+    if (win && typeof win.focused === "boolean") {
+      state.windowFocused = win.focused;
+    }
+  } catch {}
+}
+
 async function refreshActiveTab() {
   await flush();
+  if (!state.windowFocused) {
+    await syncWindowFocus();
+  }
   if (state.paused || !state.windowFocused || state.userIdle) {
     state.activeSince = 0;
     await persistState();
@@ -242,11 +336,15 @@ api.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
       const dom = extractDomain(tab.url);
       const url = cleanUrl(tab.url);
       if (dom && dom === state.activeDomain) {
+        if (url && state.activeUrl && url !== state.activeUrl) {
+          await refreshActiveTab();
+          return;
+        }
         const nextTitle = cleanTitle(changeInfo.title, dom, url);
         if (nextTitle && nextTitle !== state.activeTitle) {
           state.activeTitle = nextTitle;
-          state.activeUrl = url;
-          await postUsage(dom, nextTitle, url, 1);
+          state.activeUrl = url || state.activeUrl;
+          await postUsage(dom, nextTitle, state.activeUrl, 1);
           await persistState();
         }
       } else {
@@ -278,7 +376,7 @@ if (api.alarms) {
   api.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name === "wolium-flush") {
       serialized(async () => {
-        if (!state.activeDomain) {
+        if (!state.windowFocused || !state.activeDomain) {
           await refreshActiveTab();
         } else {
           await flush();

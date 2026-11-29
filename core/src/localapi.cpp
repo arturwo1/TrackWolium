@@ -52,7 +52,7 @@ ApiRequest parse_api_request_ex(const std::string& request, int port) {
   std::istringstream line(head.substr(0, eol));
   std::string method, target, version;
   line >> method >> target >> version;
-  if ((method != "GET" && method != "POST") || target.empty() || target[0] != '/' || version.rfind("HTTP/1.", 0) != 0) return out;
+  if ((method != "GET" && method != "POST" && method != "OPTIONS") || target.empty() || target[0] != '/' || version.rfind("HTTP/1.", 0) != 0) return out;
   std::string host;
   std::istringstream rest(head.substr(eol + 2));
   std::string h;
@@ -83,9 +83,10 @@ bool parse_api_request(const std::string& request, int port, std::string& path) 
 }
 
 std::string http_response(int status, const std::string& body, const std::string& type) {
-  const char* text = status == 200 ? "OK" : (status == 404 ? "Not Found" : "Bad Request");
+  const char* text = status == 200 ? "OK" : (status == 204 ? "No Content" : (status == 404 ? "Not Found" : "Bad Request"));
   std::ostringstream o;
   o << "HTTP/1.1 " << status << ' ' << text << "\r\nContent-Type: " << type << "\r\nContent-Length: " << body.size()
+    << "\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type"
     << "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
     << body;
   return o.str();
@@ -222,14 +223,8 @@ void append_utf8(std::string& out, unsigned int cp) {
   }
 }
 
-bool json_string(const std::string& json, const std::string& key, std::string& out) {
-  std::string pat = "\"" + key + "\"";
-  std::size_t p = json.find(pat);
-  if (p == std::string::npos) return false;
-  p = json.find(':', p + pat.size());
-  if (p == std::string::npos) return false;
-  p = json.find_first_not_of(" \t\r\n", p + 1);
-  if (p == std::string::npos || json[p] != '"') return false;
+bool read_json_str(const std::string& json, std::size_t& p, std::string& out) {
+  if (p >= json.size() || json[p] != '"') return false;
   ++p;
   std::string val;
   while (p < json.size() && json[p] != '"') {
@@ -260,23 +255,85 @@ bool json_string(const std::string& json, const std::string& key, std::string& o
     val.push_back(json[p++]);
   }
   if (p >= json.size() || json[p] != '"') return false;
-  out = val;
+  ++p;
+  out = std::move(val);
   return true;
 }
 
-bool json_int(const std::string& json, const std::string& key, long long& out) {
-  std::string pat = "\"" + key + "\"";
-  std::size_t p = json.find(pat);
+bool skip_json_val(const std::string& json, std::size_t& p) {
+  p = json.find_first_not_of(" \t\r\n", p);
   if (p == std::string::npos) return false;
-  p = json.find(':', p + pat.size());
-  if (p == std::string::npos) return false;
-  p = json.find_first_not_of(" \t\r\n", p + 1);
-  if (p == std::string::npos) return false;
-  std::size_t end = p;
-  while (end < json.size() && std::isdigit(static_cast<unsigned char>(json[end]))) ++end;
-  if (end == p || end - p > 12) return false;
-  out = std::stoll(json.substr(p, end - p));
+  char c = json[p];
+  if (c == '"') {
+    std::string dummy;
+    return read_json_str(json, p, dummy);
+  }
+  if (c == '{' || c == '[') {
+    char open_c = c;
+    char close_c = c == '{' ? '}' : ']';
+    int depth = 1;
+    ++p;
+    while (p < json.size() && depth > 0) {
+      if (json[p] == '"') {
+        std::string dummy;
+        if (!read_json_str(json, p, dummy)) return false;
+        continue;
+      }
+      if (json[p] == open_c) ++depth;
+      else if (json[p] == close_c) --depth;
+      ++p;
+    }
+    return depth == 0;
+  }
+  while (p < json.size()) {
+    char ch = json[p];
+    if (ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') break;
+    ++p;
+  }
   return true;
+}
+
+bool find_top_json_field(const std::string& json, const std::string& key, bool want_str, std::string& out_str, long long& out_int) {
+  std::size_t p = json.find_first_not_of(" \t\r\n");
+  if (p == std::string::npos || json[p] != '{') return false;
+  ++p;
+  while (p < json.size()) {
+    p = json.find_first_not_of(" \t\r\n", p);
+    if (p == std::string::npos || json[p] == '}') return false;
+    std::string k;
+    if (!read_json_str(json, p, k)) return false;
+    p = json.find_first_not_of(" \t\r\n", p);
+    if (p == std::string::npos || json[p] != ':') return false;
+    p = json.find_first_not_of(" \t\r\n", p + 1);
+    if (p == std::string::npos) return false;
+    if (k == key) {
+      if (want_str) return read_json_str(json, p, out_str);
+      std::size_t end = p;
+      while (end < json.size() && std::isdigit(static_cast<unsigned char>(json[end]))) ++end;
+      if (end == p || end - p > 12) return false;
+      out_int = std::stoll(json.substr(p, end - p));
+      return true;
+    }
+    if (!skip_json_val(json, p)) return false;
+    p = json.find_first_not_of(" \t\r\n", p);
+    if (p == std::string::npos) return false;
+    if (json[p] == ',') {
+      ++p;
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+bool json_string(const std::string& json, const std::string& key, std::string& out) {
+  long long unused = 0;
+  return find_top_json_field(json, key, true, out, unused);
+}
+
+bool json_int(const std::string& json, const std::string& key, long long& out) {
+  std::string unused;
+  return find_top_json_field(json, key, false, unused, out);
 }
 
 std::string utf8_truncate(const std::string& s, std::size_t max_bytes) {
@@ -392,10 +449,10 @@ std::string ext_setup_html(const std::string& query) {
   std::string title = ru ? "Wolium — установка расширения браузера" : "Wolium — Browser extension setup";
   std::string heading = ru ? "Установка расширения Wolium" : "Wolium browser extension setup";
   std::string lead = ru
-      ? "Браузеры из соображений безопасности не позволяют другим программам открывать служебные вкладки (chrome://, opera://, edge://) напрямую. Нужный адрес уже скопирован в буфер обмена."
-      : "For security, browsers block external apps from opening internal pages (chrome://, opera://, edge://) directly. The exact address has already been copied to your clipboard.";
+      ? "Браузеры из соображений безопасности не позволяют другим программам открывать служебные вкладки (chrome://, opera://, edge://) напрямую. Скопируйте нужную ссылку ниже кнопкой «Копировать»."
+      : "For security, browsers block external apps from opening internal pages (chrome://, opera://, edge://) directly. Click Copy below to copy the browser URL.";
   std::string step1 = ru ? "1. Откройте страницу расширений в этой вкладке" : "1. Open the extensions page in this tab";
-  std::string step1Hint = ru ? "Нажмите адресную строку (Ctrl+L), вставьте адрес (Ctrl+V) и нажмите Enter:" : "Focus the address bar (Ctrl+L), paste the address (Ctrl+V) and press Enter:";
+  std::string step1Hint = ru ? "Нажмите «Копировать», затем кликните в адресную строку (Ctrl+L), вставьте ссылку (Ctrl+V) и нажмите Enter:" : "Click Copy, focus the address bar (Ctrl+L), paste the link (Ctrl+V) and press Enter:";
   std::string step2 = ru ? "2. Включите режим разработчика и загрузите папку расширения" : "2. Enable Developer mode and load the extension folder";
   std::string step2Hint = ru ? "Включите «Режим разработчика», нажмите «Загрузить распакованное расширение» и выберите папку:" : "Enable \"Developer mode\", click \"Load unpacked\" and select this folder:";
   std::string step3 = ru ? "3. Закрепите иконку Wolium и обновляйте при апдейтах" : "3. Pin the Wolium icon & reload after updates";
@@ -444,6 +501,7 @@ ApiReply route_api(const std::string& method, const std::string& target, const s
   std::string path = target.substr(0, qm);
   std::string query = qm == std::string::npos ? std::string() : target.substr(qm + 1);
   if (path.size() > 1 && path.back() == '/') path.pop_back();
+  if (method == "OPTIONS") return {204, "text/plain; charset=utf-8", ""};
   if (method == "POST") {
     if (path != "/v1/browser") return {404, kJson, "{\"error\":\"not found\"}"};
     std::string browser, domain, title, url;

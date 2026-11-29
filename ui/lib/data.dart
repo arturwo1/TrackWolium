@@ -260,6 +260,31 @@ class SiteUsage {
   String get openUrl => (url.startsWith('http://') || url.startsWith('https://')) ? url : 'https://$domain';
 }
 
+class SitePageUsage {
+  const SitePageUsage(this.browser, this.domain, this.page, this.ms, [this.title = '', this.url = '']);
+
+  final String browser;
+  final String domain;
+  final String page;
+  final int ms;
+  final String title;
+  final String url;
+
+  String get cleanTitle => cleanSiteTitle(title, domain);
+
+  String get displayTitle {
+    final ct = cleanTitle;
+    return ct.isNotEmpty ? ct : page;
+  }
+
+  String get openUrl {
+    final u = url.trim();
+    if (u.startsWith('http://') || u.startsWith('https://')) return u;
+    final p = page.startsWith('/') ? page : '/$page';
+    return 'https://$domain$p';
+  }
+}
+
 class SiteContrib {
   const SiteContrib(this.start, this.end, this.browser, this.domain, this.title, this.ms);
 
@@ -495,14 +520,19 @@ class Usage {
 
   static String? browserIdForApp(String app) {
     final a = app.toLowerCase();
-    if (a == 'chrome.exe' || a.contains('google-chrome') || a == 'com.android.chrome' || a == 'chromium.exe' || a.contains('chromium')) return 'chrome';
-    if (a == 'msedge.exe' || a.contains('microsoft-edge') || a == 'com.microsoft.emmx' || a.contains('msedge')) return 'edge';
-    if (a == 'opera.exe' || a == 'opera_gx.exe' || a.contains('opera') || a == 'com.opera.browser' || a == 'com.opera.gx') return 'opera';
-    if (a == 'brave.exe' || a.contains('brave') || a == 'com.brave.browser') return 'brave';
+    if (a == 'chrome.exe' || a.contains('google-chrome') || a == 'com.android.chrome' || a.startsWith('com.chrome.') || a == 'chromium.exe' || a.contains('chromium') || a == 'com.android.browser' || a.contains('vanadium') || a.contains('cromite') || a.contains('ecosia')) return 'chrome';
+    if (a == 'msedge.exe' || a.contains('microsoft-edge') || a.startsWith('com.microsoft.emmx') || a.contains('msedge')) return 'edge';
+    if (a == 'opera.exe' || a == 'opera_gx.exe' || a.contains('opera') || a.startsWith('com.opera.')) return 'opera';
+    if (a == 'brave.exe' || a.contains('brave') || a.startsWith('com.brave.browser')) return 'brave';
     if (a == 'vivaldi.exe' || a.contains('vivaldi')) return 'vivaldi';
     if (a == 'browser.exe' || a.contains('yandex')) return 'yandex';
     if (a == 'arc.exe' || a == 'arc' || a.contains('arc browser')) return 'arc';
-    if (a == 'firefox.exe' || a.contains('firefox') || a == 'org.mozilla.firefox' || a == 'zen.exe' || a.contains('zen browser') || a == 'librewolf.exe' || a.contains('librewolf') || a == 'floorp.exe' || a.contains('floorp') || a == 'waterfox.exe' || a.contains('waterfox')) return 'firefox';
+    if (a.startsWith('com.sec.android.app.sbrowser')) return 'samsung';
+    if (a == 'com.duckduckgo.mobile.android') return 'duckduckgo';
+    if (a == 'com.kiwibrowser.browser') return 'kiwi';
+    if (a.startsWith('com.ucmobile')) return 'uc';
+    if (a.startsWith('com.mi.globalbrowser')) return 'miui';
+    if (a == 'firefox.exe' || a.contains('firefox') || a.startsWith('org.mozilla.f') || a.contains('iceraven') || a == 'zen.exe' || a.contains('zen browser') || a == 'librewolf.exe' || a.contains('librewolf') || a == 'floorp.exe' || a.contains('floorp') || a == 'waterfox.exe' || a.contains('waterfox')) return 'firefox';
     return null;
   }
 
@@ -642,6 +672,140 @@ class Usage {
       browsers.forEach((b, m) {
         bOut[b] = m.entries.map((e) => SiteUsage(b, e.key, e.value.ms, e.value.title, e.value.url)).toList()
           ..sort((a, b) => b.ms.compareTo(a.ms));
+      });
+      out[dev] = bOut;
+    });
+    return out;
+  }
+
+  Map<String, Map<String, List<SitePageUsage>>> browserPages(String from, String to, {Set<String> devices = const {'local'}, int? startEpoch, int? endEpoch}) {
+    final byDev = browserPagesByDevice(from, to, devices: devices, startEpoch: startEpoch, endEpoch: endEpoch);
+    final agg = <String, Map<String, Map<String, ({int ms, String title, String url})>>>{};
+    byDev.forEach((_, browsers) {
+      browsers.forEach((b, domains) {
+        final bMap = agg.putIfAbsent(b, () => {});
+        domains.forEach((dom, pages) {
+          final pMap = bMap.putIfAbsent(dom, () => {});
+          for (final p in pages) {
+            final prev = pMap[p.page];
+            pMap[p.page] = (
+              ms: (prev?.ms ?? 0) + p.ms,
+              title: p.title.isNotEmpty ? p.title : (prev?.title ?? ''),
+              url: p.url.isNotEmpty ? p.url : (prev?.url ?? ''),
+            );
+          }
+        });
+      });
+    });
+    final out = <String, Map<String, List<SitePageUsage>>>{};
+    agg.forEach((b, domains) {
+      final dOut = <String, List<SitePageUsage>>{};
+      domains.forEach((dom, pages) {
+        dOut[dom] = pages.entries.map((e) => SitePageUsage(b, dom, e.key, e.value.ms, e.value.title, e.value.url)).toList()
+          ..sort((a, c) => c.ms.compareTo(a.ms));
+      });
+      out[b] = dOut;
+    });
+    return out;
+  }
+
+  Map<String, Map<String, Map<String, List<SitePageUsage>>>> browserPagesByDevice(String from, String to, {Set<String> devices = const {'local'}, int? startEpoch, int? endEpoch}) {
+    final db = _open();
+    final out = <String, Map<String, Map<String, List<SitePageUsage>>>>{};
+    if (db == null) return out;
+    final sliced = startEpoch != null && endEpoch != null && endEpoch > startEpoch;
+    final domainRatio = <String, double>{};
+    if (sliced) {
+      final totalByDom = <String, int>{};
+      final sliceByDom = <String, int>{};
+      if (_hasLocal(devices)) {
+        try {
+          for (final r in db.select('SELECT browser, domain, SUM(ms) AS ms FROM browser_usage WHERE day BETWEEN ? AND ? GROUP BY browser, domain', [from, to])) {
+            final k = 'local\u0000${(r['browser'] as String).toLowerCase()}\u0000${r['domain']}';
+            totalByDom[k] = (totalByDom[k] ?? 0) + (r['ms'] as int);
+          }
+        } catch (_) {}
+        try {
+          for (final r in db.select('SELECT day, slot, browser, domain, ms FROM browser_timeline WHERE day BETWEEN ? AND ?', [from, to])) {
+            final ov = _slotOverlapMs(r['day'] as String, r['slot'] as int, r['ms'] as int, startEpoch, endEpoch);
+            if (ov <= 0) continue;
+            final k = 'local\u0000${(r['browser'] as String).toLowerCase()}\u0000${r['domain']}';
+            sliceByDom[k] = (sliceByDom[k] ?? 0) + ov;
+          }
+        } catch (_) {}
+      }
+      final remotes = _remoteIds(devices);
+      if (remotes.isNotEmpty) {
+        final ph = List.filled(remotes.length, '?').join(',');
+        try {
+          for (final r in db.select('SELECT device, browser, domain, SUM(ms) AS ms FROM remote_browser_usage WHERE device IN ($ph) AND day BETWEEN ? AND ? GROUP BY device, browser, domain', [...remotes, from, to])) {
+            final k = '${r['device']}\u0000${(r['browser'] as String).toLowerCase()}\u0000${r['domain']}';
+            totalByDom[k] = (totalByDom[k] ?? 0) + (r['ms'] as int);
+          }
+        } catch (_) {}
+        try {
+          for (final r in db.select('SELECT device, day, slot, browser, domain, ms FROM remote_browser_timeline WHERE device IN ($ph) AND day BETWEEN ? AND ?', [...remotes, from, to])) {
+            final ov = _slotOverlapMs(r['day'] as String, r['slot'] as int, r['ms'] as int, startEpoch, endEpoch);
+            if (ov <= 0) continue;
+            final k = '${r['device']}\u0000${(r['browser'] as String).toLowerCase()}\u0000${r['domain']}';
+            sliceByDom[k] = (sliceByDom[k] ?? 0) + ov;
+          }
+        } catch (_) {}
+      }
+      totalByDom.forEach((k, tot) {
+        if (tot > 0) domainRatio[k] = ((sliceByDom[k] ?? 0) / tot).clamp(0.0, 1.0).toDouble();
+      });
+    }
+
+    final agg = <String, Map<String, Map<String, Map<String, ({int ms, String title, String url})>>>>{};
+    void feed(String dev, String browser, String domain, String page, int ms, String title, String url) {
+      if (ms <= 0 || domain.isEmpty || page.isEmpty) return;
+      final b = browser.toLowerCase();
+      var scaled = ms;
+      if (sliced) {
+        final ratio = domainRatio['$dev\u0000$b\u0000$domain'] ?? 0.0;
+        if (ratio <= 0) return;
+        scaled = (ms * ratio).round();
+        if (scaled <= 0) return;
+      }
+      final dMap = agg.putIfAbsent(dev, () => {});
+      final bMap = dMap.putIfAbsent(b, () => {});
+      final pMap = bMap.putIfAbsent(domain, () => {});
+      final prev = pMap[page];
+      final ct = cleanSiteTitle(title, domain);
+      pMap[page] = (
+        ms: (prev?.ms ?? 0) + scaled,
+        title: ct.isNotEmpty ? ct : (prev?.title ?? ''),
+        url: url.trim().isNotEmpty ? url.trim() : (prev?.url ?? ''),
+      );
+    }
+
+    if (_hasLocal(devices)) {
+      try {
+        for (final r in db.select('SELECT browser, domain, page, ms, title, url FROM browser_pages WHERE day BETWEEN ? AND ? ORDER BY day ASC', [from, to])) {
+          feed('local', r['browser'] as String, r['domain'] as String, r['page'] as String, r['ms'] as int, r['title'] as String? ?? '', r['url'] as String? ?? '');
+        }
+      } catch (_) {}
+    }
+    final remotes = _remoteIds(devices);
+    if (remotes.isNotEmpty) {
+      final ph = List.filled(remotes.length, '?').join(',');
+      try {
+        for (final r in db.select('SELECT device, browser, domain, page, ms, title, url FROM remote_browser_pages WHERE device IN ($ph) AND day BETWEEN ? AND ? ORDER BY day ASC', [...remotes, from, to])) {
+          feed(r['device'] as String, r['browser'] as String, r['domain'] as String, r['page'] as String, r['ms'] as int, r['title'] as String? ?? '', r['url'] as String? ?? '');
+        }
+      } catch (_) {}
+    }
+
+    agg.forEach((dev, browsers) {
+      final bOut = <String, Map<String, List<SitePageUsage>>>{};
+      browsers.forEach((b, domains) {
+        final dOut = <String, List<SitePageUsage>>{};
+        domains.forEach((dom, pages) {
+          dOut[dom] = pages.entries.map((e) => SitePageUsage(b, dom, e.key, e.value.ms, e.value.title, e.value.url)).toList()
+            ..sort((a, c) => c.ms.compareTo(a.ms));
+        });
+        bOut[b] = dOut;
       });
       out[dev] = bOut;
     });

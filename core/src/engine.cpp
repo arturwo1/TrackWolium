@@ -348,6 +348,9 @@ void Engine::step(TimePoint now) {
       tracker_ = Tracker(max_gap_);
       day_ = day;
       tracker_.seed(store_->load_day(day_));
+      prev_open_apps_.clear();
+      last_open_at_.clear();
+      open_tracking_started_ = false;
     }
   }
 
@@ -389,6 +392,36 @@ void Engine::step(TimePoint now) {
           if (iv.state == State::Focused) pending_afk_[{slot_fn_(), iv.app}] += iv.ms.count();
         }
       }
+    }
+    if (!metrics_.no_time) {
+      std::map<std::string, State> best_state;
+      for (const auto& sm : samples) {
+        auto it = best_state.find(sm.app);
+        if (it == best_state.end() || static_cast<int>(sm.state) < static_cast<int>(it->second)) {
+          best_state[sm.app] = sm.state;
+        }
+      }
+      std::set<std::string> curr_open;
+      for (const auto& kv : best_state) {
+        if (kv.second != State::Background) curr_open.insert(kv.first);
+      }
+      int slot = slot_fn_();
+      if (!open_tracking_started_) {
+        open_tracking_started_ = true;
+      } else {
+        for (const auto& app : curr_open) {
+          if (prev_open_apps_.count(app) == 0) {
+            auto prev_t = last_open_at_.find(app);
+            bool transient = prev_t != last_open_at_.end() && (now - prev_t->second) < Duration(10000);
+            if (!transient) {
+              pending_app_stats_[{app, "opens"}] += 1;
+              pending_slot_stats_[{slot, app, "opens"}] += 1;
+            }
+          }
+        }
+      }
+      for (const auto& app : curr_open) last_open_at_[app] = now;
+      prev_open_apps_ = std::move(curr_open);
     }
     if (metrics_.any()) sample_metrics(now, samples);
     else sample_battery(now, nullptr);

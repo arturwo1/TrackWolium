@@ -16,6 +16,6 @@ else()
   target_compile_options(tw_sqlite3 PRIVATE -w)
 endif()
 
-add_library(tw_storage STATIC src/sqlite_store.cpp)
+add_library(tw_storage STATIC src/sqlite_store.cpp src/p2p_snapshot.cpp)
 target_include_directories(tw_storage PUBLIC include)
 target_link_libraries(tw_storage PUBLIC tw_core PRIVATE tw_sqlite3)

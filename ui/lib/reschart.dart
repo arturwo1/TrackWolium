@@ -128,6 +128,7 @@ class ResSeries {
 
   bool get isPeak => id == 'peak';
   bool get isSum => id == 'opens' || id == 'notifs' || id == 'unlocks' || id == 'appbattery' || id.startsWith('power_') || id == 'realfocus';
+  bool get isState => id == 'ram' || id == 'sysram' || id.startsWith('sysram:') || id.startsWith('sysdisk') || id == 'battery' || id.startsWith('battery:');
 
   static int lowerBound(List<Offset> list, double x) {
     var lo = 0;
@@ -141,6 +142,31 @@ class ResSeries {
       }
     }
     return lo;
+  }
+
+  static double? _interpolatedAt(List<Offset> list, double x) {
+    if (list.isEmpty) return null;
+    if (list.length == 1) {
+      return (x - list.first.dx).abs() <= 86400 ? list.first.dy : null;
+    }
+    final i = lowerBound(list, x);
+    if (i == 0) {
+      return (list.first.dx - x) <= 600 ? list.first.dy : null;
+    }
+    if (i >= list.length) {
+      return (x - list.last.dx) <= 86400 ? list.last.dy : null;
+    }
+    final p0 = list[i - 1];
+    final p1 = list[i];
+    final dx = p1.dx - p0.dx;
+    if (dx <= 0) return p0.dy;
+    if (dx <= 86400) {
+      final t = (x - p0.dx) / dx;
+      return p0.dy + (p1.dy - p0.dy) * t;
+    }
+    if ((x - p0.dx) <= 86400) return p0.dy;
+    if ((p1.dx - x) <= 600) return p1.dy;
+    return null;
   }
 
   double maxIn(double a, double b) {
@@ -166,6 +192,10 @@ class ResSeries {
       sum += p.dy;
       count++;
     }
+    if (count == 0 && isState && points.isNotEmpty) {
+      final interp = _interpolatedAt(points, (a + b) / 2);
+      if (interp != null) return (min: interp, max: interp, avg: interp);
+    }
     if (count == 0) return (min: 0.0, max: 0.0, avg: 0.0);
     return (min: minV, max: maxV, avg: sum / count);
   }
@@ -180,6 +210,10 @@ class ResSeries {
     }
     if (list.isNotEmpty) return _fold(list);
     final mid = (a + b) / 2;
+    if (isState) {
+      final interp = _interpolatedAt(prevPoints, mid);
+      if (interp != null) return interp;
+    }
     final i = lowerBound(prevPoints, mid);
     var best = -1;
     var bestDist = double.infinity;
@@ -214,7 +248,7 @@ class ResSeries {
         best = i - 1;
         d = (points[i - 1].dx - mid).abs();
       }
-      if (d <= math.max(b - a, 600)) out.add(best);
+      if (d <= math.max(b - a, isState ? 86400 : 600)) out.add(best);
     }
     return out;
   }
@@ -227,7 +261,19 @@ class ResSeries {
     return l.reduce((a, b) => a + b) / l.length;
   }
 
-  double valueIn(double a, double b) => _fold([for (final i in indexesIn(a, b)) points[i].dy]);
+  double valueIn(double a, double b) {
+    final direct = <double>[];
+    for (var i = lowerBound(points, a); i < points.length; i++) {
+      if (points[i].dx >= b) break;
+      direct.add(points[i].dy);
+    }
+    if (direct.isNotEmpty) return _fold(direct);
+    if (isState && points.isNotEmpty) {
+      final interp = _interpolatedAt(points, (a + b) / 2);
+      if (interp != null) return interp;
+    }
+    return _fold([for (final i in indexesIn(a, b)) points[i].dy]);
+  }
 
   Map<String, double> appsIn(double a, double b) {
     final idx = indexesIn(a, b);
@@ -318,11 +364,11 @@ List<ResSeries> buildSeries({
   final multiDev = sysDevs.length > 1;
   if (ids.contains('sysram')) {
     if (!multiDev) {
-      out.add(ResSeries('sysram', metricName('sysram'), seriesColors[_idColor['sysram']!], _size, [for (final p in sys) if (p.kind == 'ram') Offset(p.t.toDouble(), (p.total - p.free).toDouble())]));
+      out.add(ResSeries('sysram', metricName('sysram'), seriesColors[_idColor['sysram']!], _size, [for (final p in sys) if (p.kind == 'ram' && p.total > 0) Offset(p.t.toDouble(), (p.total - p.free).toDouble())]));
     } else {
       for (var i = 0; i < sysDevs.length; i++) {
         final dev = sysDevs[i];
-        final ptsDev = [for (final p in sys) if (p.device == dev && p.kind == 'ram') Offset(p.t.toDouble(), (p.total - p.free).toDouble())];
+        final ptsDev = [for (final p in sys) if (p.device == dev && p.kind == 'ram' && p.total > 0) Offset(p.t.toDouble(), (p.total - p.free).toDouble())];
         if (ptsDev.isEmpty) continue;
         final dLabel = deviceNames[dev] ?? dev;
         out.add(ResSeries('sysram:$dev', '${metricName('sysram')} ($dLabel)', seriesColors[(5 + i * 2) % seriesColors.length], _size, ptsDev));
@@ -342,23 +388,23 @@ List<ResSeries> buildSeries({
       final mount = k.kind.substring(5);
       final label = multiDev ? '${metricName('sysdisk')} $mount ($dLabel)' : '${metricName('sysdisk')} $mount';
       final id = multiDev ? 'sysdisk:${k.device}:${k.kind}' : 'sysdisk:${k.kind}';
-      out.add(ResSeries(id, label, seriesColors[(18 + i) % seriesColors.length], _size, [for (final p in sys) if (p.device == k.device && p.kind == k.kind) Offset(p.t.toDouble(), (p.total - p.free).toDouble())]));
+      out.add(ResSeries(id, label, seriesColors[(18 + i) % seriesColors.length], _size, [for (final p in sys) if (p.device == k.device && p.kind == k.kind && p.total > 0) Offset(p.t.toDouble(), (p.total - p.free).toDouble())]));
     }
   }
   if (ids.contains('battery')) {
     final batDevs = <String>[];
     for (final p in sys) {
-      if (p.kind == 'battery' && !batDevs.contains(p.device)) batDevs.add(p.device);
+      if (p.kind == 'battery' && p.total >= 0 && p.total <= 100 && !batDevs.contains(p.device)) batDevs.add(p.device);
     }
     if (batDevs.length <= 1) {
-      final ptsBat = [for (final p in sys) if (p.kind == 'battery') Offset(p.t.toDouble(), p.total.clamp(0, 100).toDouble())];
+      final ptsBat = [for (final p in sys) if (p.kind == 'battery' && p.total >= 0 && p.total <= 100) Offset(p.t.toDouble(), p.total.toDouble())];
       if (ptsBat.isNotEmpty) {
         out.add(ResSeries('battery', metricName('battery'), seriesColors[_idColor['battery']!], _pctText, ptsBat));
       }
     } else {
       for (var i = 0; i < batDevs.length; i++) {
         final dev = batDevs[i];
-        final ptsBat = [for (final p in sys) if (p.device == dev && p.kind == 'battery') Offset(p.t.toDouble(), p.total.clamp(0, 100).toDouble())];
+        final ptsBat = [for (final p in sys) if (p.device == dev && p.kind == 'battery' && p.total >= 0 && p.total <= 100) Offset(p.t.toDouble(), p.total.toDouble())];
         if (ptsBat.isEmpty) continue;
         final dLabel = deviceNames[dev] ?? dev;
         out.add(ResSeries('battery:$dev', '${metricName('battery')} ($dLabel)', seriesColors[(7 + i * 3) % seriesColors.length], _pctText, ptsBat));

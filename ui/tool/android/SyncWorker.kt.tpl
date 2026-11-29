@@ -239,17 +239,24 @@ object Sync {
         val usage = HashMap<String, Long>()
         val timeline = HashMap<String, Long>()
         val opens = HashMap<String, Long>()
+        val prevStopByApp = HashMap<String, Long>()
         val aSec = a / 1000
         val bSec = b / 1000
-        val cursor = db.rawQuery("SELECT app, start, stop FROM sessions WHERE stop > $aSec AND start < $bSec", null)
+        val cursor = db.rawQuery("SELECT app, start, stop FROM sessions WHERE stop > $aSec AND start < $bSec ORDER BY start ASC, stop ASC", null)
         while (cursor.moveToNext()) {
           val app = cursor.getString(0)
           val rawStart = cursor.getLong(1)
+          val rawStop = cursor.getLong(2)
           var from = rawStart * 1000
-          val to = minOf(cursor.getLong(2) * 1000, b)
+          val to = minOf(rawStop * 1000, b)
           if (rawStart in aSec until bSec) {
-            opens[app] = (opens[app] ?: 0L) + 1L
+            val prevStop = prevStopByApp[app]
+            if (prevStop == null || rawStart - prevStop > 30L) {
+              opens[app] = (opens[app] ?: 0L) + 1L
+            }
           }
+          val curPrev = prevStopByApp[app]
+          prevStopByApp[app] = if (curPrev == null) rawStop else maxOf(curPrev, rawStop)
           if (from < a) from = a
           if (to <= from) continue
           usage[app] = (usage[app] ?: 0L) + (to - from)
@@ -342,28 +349,8 @@ object Sync {
   private const val SCHEMA_SYS_EVENTS = "CREATE TABLE IF NOT EXISTS sys_events(ts INTEGER NOT NULL, kind TEXT NOT NULL, duration_ms INTEGER NOT NULL DEFAULT 0, extra TEXT NOT NULL DEFAULT '', PRIMARY KEY(ts, kind)) WITHOUT ROWID"
   private const val SCHEMA_SYSMON = "CREATE TABLE IF NOT EXISTS sysmon(ts INTEGER NOT NULL, kind TEXT NOT NULL, a INTEGER NOT NULL, b INTEGER NOT NULL, PRIMARY KEY(ts, kind)) WITHOUT ROWID"
 
-  @Synchronized
-  fun sampleBatteryNow(ctx: Context) {
-    val dir = dir(ctx)
-    if (!File(dir, "consent").exists() || File(dir, "paused").exists()) return
-    val file = File(dir, "usage.db")
-    if (!file.exists()) return
-    val db = SQLiteDatabase.openOrCreateDatabase(file, null)
-    try {
-      db.enableWriteAheadLogging()
-      db.execSQL(SCHEMA_APP_STATS)
-      db.execSQL(SCHEMA_SLOT_STATS)
-      db.execSQL(SCHEMA_SYSMON)
-      sampleBattery(ctx, db, System.currentTimeMillis() / 1000L)
-      db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).close()
-    } catch (_: Exception) {
-    } finally {
-      db.close()
-    }
-  }
-
-  private fun sampleBattery(ctx: Context, db: SQLiteDatabase, nowSec: Long) {
-    try {
+  private fun readBatteryInfo(ctx: Context): Pair<Int, Int>? {
+    return try {
       val sticky = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
       var pct = -1
       var charging = 0
@@ -381,12 +368,18 @@ object Sync {
         if (cap in 0..100) pct = cap
         if (charging == 0 && bm != null && bm.isCharging) charging = 1
       }
-      if (pct !in 0..100) return
+      if (pct !in 0..100) null else Pair(pct, charging)
+    } catch (_: Exception) {
+      null
+    }
+  }
 
+  private fun readBatteryStateFile(ctx: Context): Triple<Long, Int, Int> {
+    var prevTs = 0L
+    var prevPct = -1
+    var prevCharging = 0
+    try {
       val stateFile = File(dir(ctx), "battery_state")
-      var prevTs = 0L
-      var prevPct = -1
-      var prevCharging = 0
       if (stateFile.exists()) {
         val parts = stateFile.readText().trim().split(' ')
         if (parts.size >= 3) {
@@ -395,10 +388,48 @@ object Sync {
           prevCharging = parts[2].toIntOrNull() ?: 0
         }
       }
+    } catch (_: Exception) {
+    }
+    return Triple(prevTs, prevPct, prevCharging)
+  }
 
-      if (prevPct != pct || prevCharging != charging || nowSec - prevTs >= 300L) {
-        db.execSQL("INSERT OR REPLACE INTO sysmon(ts, kind, a, b) VALUES(?, 'battery', ?, ?)", arrayOf<Any>(nowSec, pct, charging))
+  @Synchronized
+  fun sampleBatteryNow(ctx: Context) {
+    val dir = dir(ctx)
+    if (!File(dir, "consent").exists() || File(dir, "paused").exists()) return
+    val info = readBatteryInfo(ctx) ?: return
+    val (pct, charging) = info
+    val nowSec = System.currentTimeMillis() / 1000L
+    val (prevTs, prevPct, prevCharging) = readBatteryStateFile(ctx)
+    if (prevPct == pct && prevCharging == charging && nowSec - prevTs < 300L) return
+    dir.mkdirs()
+    val file = File(dir, "usage.db")
+    val db = SQLiteDatabase.openOrCreateDatabase(file, null)
+    try {
+      db.enableWriteAheadLogging()
+      db.rawQuery("PRAGMA busy_timeout=3000", null).close()
+      db.execSQL(SCHEMA_APP_STATS)
+      db.execSQL(SCHEMA_SLOT_STATS)
+      db.execSQL(SCHEMA_SYSMON)
+      if (sampleBattery(ctx, db, nowSec, info)) {
+        db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).close()
       }
+    } catch (_: Exception) {
+    } finally {
+      db.close()
+    }
+  }
+
+  private fun sampleBattery(ctx: Context, db: SQLiteDatabase, nowSec: Long, preRead: Pair<Int, Int>? = null): Boolean {
+    return try {
+      val info = preRead ?: readBatteryInfo(ctx) ?: return false
+      val (pct, charging) = info
+      val (prevTs, prevPct, prevCharging) = readBatteryStateFile(ctx)
+      val needRow = prevPct != pct || prevCharging != charging || nowSec - prevTs >= 300L
+      if (!needRow) return false
+
+      val stateFile = File(dir(ctx), "battery_state")
+      db.execSQL("INSERT OR REPLACE INTO sysmon(ts, kind, a, b) VALUES(?, 'battery', ?, ?)", arrayOf<Any>(nowSec, pct, charging))
 
       if (prevPct >= 0 && prevCharging == 0 && charging == 0 && pct < prevPct && prevTs > 0L && (nowSec - prevTs) in 30L..21600L) {
         val dropTenths = (prevPct - pct).toLong() * 10L
@@ -484,7 +515,9 @@ object Sync {
         }
       }
       stateFile.writeText("$nowSec $pct $charging\n")
+      true
     } catch (_: Exception) {
+      false
     }
   }
 
@@ -586,30 +619,47 @@ object Sync {
     if (!peersFile.exists()) return
     val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
     if (cm != null && Build.VERSION.SDK_INT >= 23) {
-      val net = cm.activeNetwork ?: return
-      val caps = cm.getNetworkCapabilities(net) ?: return
-      if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return
+      val activeNet = cm.activeNetwork
+      val activeCaps = activeNet?.let { cm.getNetworkCapabilities(it) }
+      val hasActiveLan = activeCaps != null &&
+        (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+      val hasAnyLan = hasActiveLan || @Suppress("DEPRECATION") cm.allNetworks.any { net ->
+        val caps = cm.getNetworkCapabilities(net)
+        caps != null && (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) &&
+          caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+      }
+      if (!hasAnyLan) return
     }
     val arr = try {
       JSONArray(peersFile.readText())
     } catch (_: Exception) {
       return
     }
-    if (arr.length() == 0) return
-    val payload = P2pService.exportSnapshotForContext(ctx)
+    val nowSec = System.currentTimeMillis() / 1000L
+    val stalePeers = ArrayList<JSONObject>()
     for (i in 0 until arr.length()) {
       val p = arr.optJSONObject(i) ?: continue
       val peerId = p.optString("id", "")
       val host = p.optString("host", "")
-      val port = p.optInt("port", P2pService.PORT)
       val token = p.optString("token", "")
+      val lastSync = p.optLong("lastSync", 0L)
       if (peerId.isEmpty() || host.isEmpty() || token.isEmpty()) continue
+      if (lastSync > 0L && nowSec - lastSync < 3600L) continue
+      stalePeers.add(p)
+    }
+    if (stalePeers.isEmpty()) return
+    val payload = P2pStore.exportSnapshotForContext(ctx)
+    for (p in stalePeers) {
+      val peerId = p.optString("id", "")
+      val host = p.optString("host", "")
+      val port = p.optInt("port", P2pStore.PORT)
+      val token = p.optString("token", "")
       var conn: HttpURLConnection? = null
       try {
         conn = (URL("http://$host:$port/p2p/sync").openConnection() as HttpURLConnection).apply {
           requestMethod = "POST"
-          connectTimeout = 5000
-          readTimeout = 45000
+          connectTimeout = 8000
+          readTimeout = 90000
           doOutput = true
           setRequestProperty("Content-Type", "application/json; charset=utf-8")
           setRequestProperty("Authorization", "Bearer $token")
@@ -617,7 +667,7 @@ object Sync {
         conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
         if (conn.responseCode == 200) {
           val text = conn.inputStream.bufferedReader().readText()
-          P2pService.importSnapshotForContext(ctx, peerId, p, JSONObject(text), host)
+          P2pStore.importSnapshotForContext(ctx, peerId, p, JSONObject(text), host)
         }
       } catch (_: Exception) {
       } finally {
@@ -750,12 +800,31 @@ object Sync {
     }
   }
 
+  private fun openRedirected(url: String, connectMs: Int, readMs: Int, acceptJson: Boolean): HttpURLConnection {
+    var cur = url
+    for (hop in 0 until 8) {
+      val c = (URL(cur).openConnection() as HttpURLConnection).apply {
+        instanceFollowRedirects = false
+        connectTimeout = connectMs
+        readTimeout = readMs
+        setRequestProperty("User-Agent", "Wolium")
+        if (acceptJson) setRequestProperty("Accept", "application/vnd.github+json")
+      }
+      val code = c.responseCode
+      if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+        val loc = c.getHeaderField("Location") ?: ""
+        c.disconnect()
+        if (loc.isEmpty()) throw java.io.IOException("redirect")
+        cur = URL(URL(cur), loc).toString()
+        continue
+      }
+      return c
+    }
+    throw java.io.IOException("too_many_redirects")
+  }
+
   private fun http(url: String): String {
-    val c = URL(url).openConnection() as HttpURLConnection
-    c.connectTimeout = 10000
-    c.readTimeout = 15000
-    c.setRequestProperty("User-Agent", "Wolium")
-    c.setRequestProperty("Accept", "application/vnd.github+json")
+    val c = openRedirected(url, 15000, 30000, true)
     try {
       return c.inputStream.bufferedReader().readText()
     } finally {
@@ -781,7 +850,8 @@ object Sync {
       } catch (ex: Exception) {
         ""
       }
-      val lang = if (saved.isNotEmpty()) saved else Locale.getDefault().language.lowercase(Locale.ROOT)
+      val rawLang = if (saved.isNotEmpty()) saved else Locale.getDefault().language
+      val lang = rawLang.lowercase(Locale.ROOT).split('-', '_').firstOrNull()?.takeIf { it.isNotEmpty() } ?: "en"
       val all = JSONObject(ctx.assets.open("strings.json").bufferedReader().readText())
       val pick = if (all.has(lang)) all.getJSONObject(lang) else all.getJSONObject("en")
       if (pick.has(key)) pick.getString(key) else all.getJSONObject("en").getString(key)
@@ -795,7 +865,7 @@ object Sync {
     try {
       val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
       nm.createNotificationChannel(NotificationChannel("api", text(ctx, "apiNotifChannel"), NotificationManager.IMPORTANCE_LOW))
-      nm.createNotificationChannel(NotificationChannel("p2p", text(ctx, "p2pNotifChannel"), NotificationManager.IMPORTANCE_LOW))
+      nm.deleteNotificationChannel("p2p")
       nm.createNotificationChannel(NotificationChannel("limits", text(ctx, "limitChannel"), NotificationManager.IMPORTANCE_DEFAULT))
       nm.createNotificationChannel(NotificationChannel("updates", text(ctx, "notifChannel"), NotificationManager.IMPORTANCE_DEFAULT))
     } catch (_: Exception) {
@@ -827,10 +897,7 @@ object Sync {
   private fun download(url: String, target: File): Boolean {
     target.parentFile?.mkdirs()
     val part = File(target.path + ".part")
-    val c = URL(url).openConnection() as HttpURLConnection
-    c.connectTimeout = 15000
-    c.readTimeout = 30000
-    c.setRequestProperty("User-Agent", "Wolium")
+    val c = openRedirected(url, 20000, 120000, false)
     try {
       if (c.responseCode != 200) return false
       val total = c.contentLengthLong

@@ -6,6 +6,7 @@
 #define NOMINMAX
 #endif
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <atomic>
 #include <cctype>
@@ -16,6 +17,7 @@
 #include <string>
 #include <thread>
 #include "tw/localapi.hpp"
+#include "tw/p2p_snapshot.hpp"
 #include "tw/rpc.hpp"
 
 namespace app {
@@ -42,6 +44,8 @@ public:
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return;
     sock_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock_ == INVALID_SOCKET) return;
+    BOOL on = TRUE;
+    setsockopt(sock_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&on), sizeof(on));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(tw::kLocalApiPort);
@@ -113,6 +117,7 @@ private:
   }
 
   std::atomic<bool> running_{false};
+  std::atomic<int> active_{0};
   SOCKET sock_ = INVALID_SOCKET;
   std::thread thread_;
   std::mutex mtx_;
@@ -294,6 +299,173 @@ private:
   std::atomic<bool> running_{false};
   HANDLE stop_event_ = nullptr;
   std::thread thread_;
+};
+
+class P2pBackgroundServer {
+public:
+  ~P2pBackgroundServer() { stop(); }
+
+  void set_config(tw::P2pConfig cfg) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    cfg_ = std::move(cfg);
+  }
+
+  bool running() const { return running_; }
+
+  void start() {
+    if (running_) return;
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return;
+    sock_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock_ == INVALID_SOCKET) return;
+    BOOL on = TRUE;
+    setsockopt(sock_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&on), sizeof(on));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<u_short>(tw::kP2pPort));
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(sock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || listen(sock_, 8) != 0) {
+      closesocket(sock_);
+      sock_ = INVALID_SOCKET;
+      return;
+    }
+    running_ = true;
+    thread_ = std::thread([this] { loop(); });
+  }
+
+  void stop() {
+    if (!running_) return;
+    running_ = false;
+    closesocket(sock_);
+    sock_ = INVALID_SOCKET;
+    if (thread_.joinable()) thread_.join();
+  }
+
+private:
+  static bool send_all(SOCKET s, const char* data, std::size_t size) {
+    while (size > 0) {
+      int chunk = size > 1048576 ? 1048576 : static_cast<int>(size);
+      int n = send(s, data, chunk, 0);
+      if (n <= 0) return false;
+      data += n;
+      size -= static_cast<std::size_t>(n);
+    }
+    return true;
+  }
+
+  void reject(SOCKET s, int status, const char* body) {
+    std::string out = tw::p2p_http_response(status, body);
+    send_all(s, out.data(), out.size());
+    closesocket(s);
+  }
+
+  void handle_client(SOCKET s, std::string remote_host) {
+    DWORD timeout = 90000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+    std::string req;
+    char buf[8192];
+    std::size_t hdr_end = std::string::npos;
+    while (req.size() < 16384) {
+      int n = recv(s, buf, sizeof(buf), 0);
+      if (n <= 0) break;
+      req.append(buf, static_cast<std::size_t>(n));
+      hdr_end = req.find("\r\n\r\n");
+      if (hdr_end != std::string::npos) break;
+    }
+    if (hdr_end == std::string::npos) {
+      std::string out = tw::p2p_http_response(400, "{\"error\":\"bad_request\"}");
+      send_all(s, out.data(), out.size());
+      closesocket(s);
+      return;
+    }
+
+    std::string hdr = req.substr(0, hdr_end);
+    std::size_t line_end = hdr.find("\r\n");
+    std::string req_line = line_end == std::string::npos ? hdr : hdr.substr(0, line_end);
+    std::size_t sp1 = req_line.find(' ');
+    std::size_t sp2 = sp1 == std::string::npos ? std::string::npos : req_line.find(' ', sp1 + 1);
+    std::string method = sp1 == std::string::npos ? "" : req_line.substr(0, sp1);
+    std::string target = (sp1 != std::string::npos && sp2 != std::string::npos) ? req_line.substr(sp1 + 1, sp2 - sp1 - 1) : "";
+    std::size_t qm = target.find('?');
+    std::string path = qm == std::string::npos ? target : target.substr(0, qm);
+
+    std::string hdr_low = hdr;
+    for (auto& ch : hdr_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+
+    std::string auth;
+    std::size_t ah = hdr_low.find("\r\nauthorization:");
+    if (ah != std::string::npos) {
+      std::size_t p = ah + 16;
+      while (p < hdr.size() && (hdr[p] == ' ' || hdr[p] == '\t')) ++p;
+      std::size_t e = hdr.find("\r\n", p);
+      auth = hdr.substr(p, e == std::string::npos ? std::string::npos : e - p);
+    }
+
+    tw::P2pConfig cfg;
+    {
+      std::lock_guard<std::mutex> lock(mtx_);
+      cfg = cfg_;
+    }
+
+    std::size_t content_len = 0;
+    std::size_t cl = hdr_low.find("\r\ncontent-length:");
+    if (cl != std::string::npos) {
+      std::size_t p = hdr_low.find_first_not_of(" \t", cl + 17);
+      std::size_t e = hdr_low.find("\r\n", p);
+      if (p != std::string::npos) {
+        long long v = std::strtoll(hdr_low.substr(p, e - p).c_str(), nullptr, 10);
+        if (v > tw::kP2pMaxBody) {
+          reject(s, 413, "{\"error\":\"too_large\"}");
+          return;
+        }
+        if (v > tw::kP2pMaxBodyAnon && !tw::p2p_authorized(cfg, auth)) {
+          reject(s, 401, "{\"error\":\"unauthorized\"}");
+          return;
+        }
+        if (v > 0) content_len = static_cast<std::size_t>(v);
+      }
+    }
+    while (req.size() < hdr_end + 4 + content_len) {
+      int n = recv(s, buf, sizeof(buf), 0);
+      if (n <= 0) break;
+      req.append(buf, static_cast<std::size_t>(n));
+    }
+    std::string body = req.size() >= hdr_end + 4 ? req.substr(hdr_end + 4, content_len) : std::string();
+
+    tw::P2pReply reply = tw::handle_p2p_request(cfg, method, path, auth, remote_host, body);
+    std::string out = tw::p2p_http_response(reply.status, reply.body);
+    send_all(s, out.data(), out.size());
+    closesocket(s);
+  }
+
+  void loop() {
+    while (running_) {
+      sockaddr_in peer{};
+      int plen = sizeof(peer);
+      SOCKET s = accept(sock_, reinterpret_cast<sockaddr*>(&peer), &plen);
+      if (s == INVALID_SOCKET) break;
+      char ip[64] = {};
+      inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
+      std::string remote_host(ip);
+      if (active_.load() >= tw::kP2pMaxClients) {
+        closesocket(s);
+        continue;
+      }
+      active_.fetch_add(1);
+      std::thread([this, s, remote_host]() {
+        handle_client(s, remote_host);
+        active_.fetch_sub(1);
+      }).detach();
+    }
+  }
+
+  std::atomic<bool> running_{false};
+  std::atomic<int> active_{0};
+  SOCKET sock_ = INVALID_SOCKET;
+  std::thread thread_;
+  std::mutex mtx_;
+  tw::P2pConfig cfg_;
 };
 
 }

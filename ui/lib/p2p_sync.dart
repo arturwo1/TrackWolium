@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 import 'package:sqlite3/sqlite3.dart';
 import 'data.dart';
 import 'device.dart' as dev;
@@ -98,8 +97,10 @@ class P2pSync {
       CREATE TABLE IF NOT EXISTS remote_usage(device TEXT NOT NULL, day TEXT NOT NULL, app TEXT NOT NULL, state INTEGER NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(device, day, app, state)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS remote_timeline(device TEXT NOT NULL, day TEXT NOT NULL, slot INTEGER NOT NULL, app TEXT NOT NULL, state INTEGER NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(device, day, slot, app, state)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS remote_apps(device TEXT NOT NULL, app TEXT NOT NULL, name TEXT NOT NULL, path TEXT NOT NULL DEFAULT '', PRIMARY KEY(device, app)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS browser_pages(day TEXT NOT NULL, browser TEXT NOT NULL, domain TEXT NOT NULL, page TEXT NOT NULL, ms INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', PRIMARY KEY(day, browser, domain, page)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS remote_browser_usage(device TEXT NOT NULL, day TEXT NOT NULL, browser TEXT NOT NULL, domain TEXT NOT NULL, ms INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', PRIMARY KEY(device, day, browser, domain)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS remote_browser_timeline(device TEXT NOT NULL, day TEXT NOT NULL, slot INTEGER NOT NULL, browser TEXT NOT NULL, domain TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', ms INTEGER NOT NULL, PRIMARY KEY(device, day, slot, browser, domain)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS remote_browser_pages(device TEXT NOT NULL, day TEXT NOT NULL, browser TEXT NOT NULL, domain TEXT NOT NULL, page TEXT NOT NULL, ms INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', PRIMARY KEY(device, day, browser, domain, page)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS day_stats(day TEXT NOT NULL, kind TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(day, kind)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS app_stats(day TEXT NOT NULL, app TEXT NOT NULL, kind TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(day, app, kind)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS slot_stats(day TEXT NOT NULL, slot INTEGER NOT NULL, app TEXT NOT NULL, kind TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(day, slot, app, kind)) WITHOUT ROWID;
@@ -128,7 +129,7 @@ class P2pSync {
         db.execute(sql);
       } catch (_) {}
     }
-    for (final tbl in const ['browser_usage', 'browser_timeline', 'remote_browser_usage', 'remote_browser_timeline']) {
+    for (final tbl in const ['browser_usage', 'browser_timeline', 'browser_pages', 'remote_browser_usage', 'remote_browser_timeline', 'remote_browser_pages']) {
       try {
         db.execute('''
           UPDATE $tbl SET title = ''
@@ -167,11 +168,40 @@ class P2pSync {
     }
   }
 
-  void _savePeers(List<PeerDevice> next) {
-    peers.value = next;
+  void _savePeers(List<PeerDevice> next, {Set<String> removeIds = const {}}) {
+    final merged = <String, PeerDevice>{};
+    try {
+      final f = File(_peersFile);
+      if (f.existsSync()) {
+        final raw = jsonDecode(f.readAsStringSync()) as List<dynamic>;
+        for (final p in raw.whereType<Map<String, dynamic>>().map(PeerDevice.fromJson)) {
+          if (p.id.isNotEmpty && p.token.isNotEmpty && !removeIds.contains(p.id)) {
+            merged[p.id] = p;
+          }
+        }
+      }
+    } catch (_) {}
+    for (final p in next) {
+      if (p.id.isEmpty || p.token.isEmpty || removeIds.contains(p.id)) continue;
+      final prev = merged[p.id];
+      merged[p.id] = prev == null
+          ? p
+          : PeerDevice(
+              id: p.id,
+              name: p.name.isNotEmpty ? p.name : prev.name,
+              platform: p.platform.isNotEmpty ? p.platform : prev.platform,
+              host: p.host.isNotEmpty ? p.host : prev.host,
+              port: p.port > 0 ? p.port : prev.port,
+              token: p.token.isNotEmpty ? p.token : prev.token,
+              lastSync: max(p.lastSync, prev.lastSync),
+              version: p.version.isNotEmpty ? p.version : prev.version,
+            );
+    }
+    final list = merged.values.toList();
+    peers.value = list;
     try {
       Directory(dataDir()).createSync(recursive: true);
-      File(_peersFile).writeAsStringSync(jsonEncode(next.map((e) => e.toJson()).toList()));
+      File(_peersFile).writeAsStringSync(jsonEncode(list.map((e) => e.toJson()).toList()));
     } catch (_) {}
   }
 
@@ -280,18 +310,36 @@ class P2pSync {
     }
   }
 
-  static const _androidChannel = MethodChannel('wolium/usage');
+  Timer? _uiBeatTimer;
+
+  File get _uiBeatFile => File('${dataDir()}${Platform.pathSeparator}p2p_ui');
+
+  bool get _needsUiBeat => Platform.isLinux || Platform.isMacOS;
+
+  void _writeUiBeat() {
+    if (!_needsUiBeat) return;
+    try {
+      Directory(dataDir()).createSync(recursive: true);
+      _uiBeatFile.writeAsStringSync('${DateTime.now().millisecondsSinceEpoch ~/ 1000}\n');
+    } catch (_) {}
+  }
+
+  void _clearUiBeat() {
+    if (!_needsUiBeat) return;
+    try {
+      if (_uiBeatFile.existsSync()) _uiBeatFile.deleteSync();
+    } catch (_) {}
+  }
 
   Future<void> start() async {
     loadPeers();
     if (_server != null) return;
-    if (Platform.isAndroid) {
-      try {
-        await _androidChannel.invokeMethod('p2pService', {'on': false});
-        await Future<void>.delayed(const Duration(milliseconds: 120));
-      } catch (_) {}
+    if (_needsUiBeat) {
+      _writeUiBeat();
+      _uiBeatTimer?.cancel();
+      _uiBeatTimer = Timer.periodic(const Duration(seconds: 5), (_) => _writeUiBeat());
     }
-    for (var attempt = 0; attempt < (Platform.isAndroid ? 3 : 1); attempt++) {
+    for (var attempt = 0; attempt < 6; attempt++) {
       try {
         _server = await HttpServer.bind(InternetAddress.anyIPv4, kP2pPort, shared: true);
         running.value = true;
@@ -302,8 +350,8 @@ class P2pSync {
         });
         return;
       } catch (_) {
-        if (Platform.isAndroid && attempt < 2) {
-          await Future<void>.delayed(const Duration(milliseconds: 180));
+        if (attempt < 5) {
+          await Future<void>.delayed(const Duration(milliseconds: 150));
         }
       }
     }
@@ -313,17 +361,15 @@ class P2pSync {
   Future<void> stop() async {
     _autoTimer?.cancel();
     _autoTimer = null;
+    _uiBeatTimer?.cancel();
+    _uiBeatTimer = null;
+    _clearUiBeat();
     _pinTimer?.cancel();
     _pinTimer = null;
     activePin.value = null;
     await _server?.close(force: true);
     _server = null;
     running.value = false;
-    if (Platform.isAndroid && !enabled && peers.value.isEmpty) {
-      try {
-        await _androidChannel.invokeMethod('p2pService', {'on': false});
-      } catch (_) {}
-    }
   }
 
   Future<void> suspendForBackground() async {
@@ -331,17 +377,11 @@ class P2pSync {
     await _server?.close(force: true);
     _server = null;
     running.value = false;
-    try {
-      await _androidChannel.invokeMethod('p2pService', {'on': false});
-    } catch (_) {}
   }
 
   Future<void> resumeFromBackground() async {
     if (!Platform.isAndroid) return;
     loadPeers();
-    try {
-      await _androidChannel.invokeMethod('p2pService', {'on': false});
-    } catch (_) {}
     if (enabled || peers.value.isNotEmpty) {
       await start();
       if (peers.value.isNotEmpty) unawaited(syncIfStale());
@@ -549,16 +589,16 @@ class P2pSync {
     final ep = parseEndpoint(peer.host, defaultPort: peer.port);
     if (ep == null) return false;
     final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 12)
-      ..idleTimeout = const Duration(seconds: 45);
+      ..connectionTimeout = const Duration(seconds: 15)
+      ..idleTimeout = const Duration(seconds: 90);
     try {
       final req = await client.post(ep.host, ep.port, '/p2p/sync');
       req.headers.contentType = ContentType.json;
       req.headers.set(HttpHeaders.authorizationHeader, 'Bearer ${peer.token}');
       req.write(jsonEncode(_exportSnapshot()));
-      final res = await req.close().timeout(const Duration(seconds: 60));
+      final res = await req.close().timeout(const Duration(seconds: 90));
       if (res.statusCode != 200) return false;
-      final text = await utf8.decoder.bind(res).join().timeout(const Duration(seconds: 60));
+      final text = await utf8.decoder.bind(res).join().timeout(const Duration(seconds: 90));
       final data = jsonDecode(text) as Map<String, dynamic>;
       _importSnapshot(peer.id, data, ep.host, ep.port);
       return true;
@@ -573,16 +613,16 @@ class P2pSync {
     final ep = parseEndpoint(peer.host, defaultPort: peer.port);
     if (ep == null) return 'failed';
     final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 12)
-      ..idleTimeout = const Duration(seconds: 25);
+      ..connectionTimeout = const Duration(seconds: 15)
+      ..idleTimeout = const Duration(seconds: 45);
     try {
       final req = await client.post(ep.host, ep.port, '/p2p/update');
       req.headers.contentType = ContentType.json;
       req.headers.set(HttpHeaders.authorizationHeader, 'Bearer ${peer.token}');
       req.write('{}');
-      final res = await req.close().timeout(const Duration(seconds: 25));
+      final res = await req.close().timeout(const Duration(seconds: 45));
       if (res.statusCode != 200) return 'failed';
-      final text = await utf8.decoder.bind(res).join().timeout(const Duration(seconds: 15));
+      final text = await utf8.decoder.bind(res).join().timeout(const Duration(seconds: 25));
       final data = jsonDecode(text) as Map<String, dynamic>;
       return data['status'] as String? ?? 'failed';
     } catch (_) {
@@ -621,7 +661,7 @@ class P2pSync {
   }
 
   void unpair(String id) {
-    _savePeers(peers.value.where((p) => p.id != id).toList());
+    _savePeers(peers.value.where((p) => p.id != id).toList(), removeIds: {id});
     try {
       final dir = Directory('${dataDir()}${Platform.pathSeparator}remote_icons${Platform.pathSeparator}${_safeSeg(id)}');
       if (dir.existsSync()) dir.deleteSync(recursive: true);
@@ -638,6 +678,7 @@ class P2pSync {
         db.execute('DELETE FROM remote_apps WHERE device = ?', [id]);
         db.execute('DELETE FROM remote_browser_usage WHERE device = ?', [id]);
         db.execute('DELETE FROM remote_browser_timeline WHERE device = ?', [id]);
+        db.execute('DELETE FROM remote_browser_pages WHERE device = ?', [id]);
         db.execute('DELETE FROM remote_day_stats WHERE device = ?', [id]);
         db.execute('DELETE FROM remote_app_stats WHERE device = ?', [id]);
         db.execute('DELETE FROM remote_slot_stats WHERE device = ?', [id]);
@@ -680,6 +721,7 @@ class P2pSync {
     final apps = <Map<String, dynamic>>[];
     final browser = <Map<String, dynamic>>[];
     final browserTimeline = <Map<String, dynamic>>[];
+    final browserPages = <Map<String, dynamic>>[];
     final dayStats = <Map<String, dynamic>>[];
     final appStats = <Map<String, dynamic>>[];
     final slotStats = <Map<String, dynamic>>[];
@@ -745,6 +787,11 @@ class P2pSync {
         try {
           for (final r in db.select('SELECT day, slot, browser, domain, title, ms FROM browser_timeline')) {
             browserTimeline.add({'day': r['day'], 'slot': r['slot'], 'browser': r['browser'], 'domain': r['domain'], 'title': r['title'], 'ms': r['ms']});
+          }
+        } catch (_) {}
+        try {
+          for (final r in db.select('SELECT day, browser, domain, page, ms, title, url FROM browser_pages')) {
+            browserPages.add({'day': r['day'], 'browser': r['browser'], 'domain': r['domain'], 'page': r['page'], 'ms': r['ms'], 'title': r['title'], 'url': r['url']});
           }
         } catch (_) {}
         try {
@@ -843,6 +890,7 @@ class P2pSync {
       'apps': apps,
       'browser_usage': browser,
       'browser_timeline': browserTimeline,
+      'browser_pages': browserPages,
       'day_stats': dayStats,
       'app_stats': appStats,
       'slot_stats': slotStats,
@@ -947,6 +995,17 @@ class P2pSync {
             final dom = item['domain'] as String? ?? '';
             final title = cleanSiteTitle(item['title'] as String? ?? '', dom);
             st.execute([peerId, item['day'], item['slot'], item['browser'], dom, title, item['ms']]);
+          }
+          st.dispose();
+        }
+
+        final bpList = data['browser_pages'] as List<dynamic>? ?? const [];
+        if (bpList.isNotEmpty) {
+          final st = db.prepare('INSERT OR REPLACE INTO remote_browser_pages(device, day, browser, domain, page, ms, title, url) VALUES(?, ?, ?, ?, ?, ?, ?, ?)');
+          for (final item in bpList.whereType<Map<String, dynamic>>()) {
+            final dom = item['domain'] as String? ?? '';
+            final title = cleanSiteTitle(item['title'] as String? ?? '', dom);
+            st.execute([peerId, item['day'], item['browser'], dom, item['page'] ?? '', item['ms'] ?? 0, title, item['url'] ?? '']);
           }
           st.dispose();
         }

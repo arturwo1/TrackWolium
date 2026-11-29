@@ -5,6 +5,7 @@
 #include <string>
 #include "net_win.hpp"
 #include "common_win.hpp"
+#include "update_win.hpp"
 #include <shellapi.h>
 #include "tw/i18n.hpp"
 #include "tw/engine.hpp"
@@ -263,6 +264,55 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   }
   g_engine = &engine;
   app::LocalApi api;
+  app::P2pBackgroundServer p2p_bg;
+  {
+    tw::P2pConfig pcfg;
+    pcfg.data_dir = tw::to_utf8(app::data_dir());
+    pcfg.db_path = opt.db.empty() ? tw::to_utf8(app::userdata(L"usage.db")) : opt.db;
+    pcfg.platform = "windows";
+    pcfg.version = app::installed_version();
+    wchar_t cname[256] = {};
+    DWORD csz = 256;
+    if (GetComputerNameW(cname, &csz) && csz > 0) pcfg.default_name = tw::to_utf8(std::wstring(cname, csz));
+#ifdef TW_STORE_BUILD
+    pcfg.store_build = true;
+#endif
+    pcfg.update_trigger = []() -> std::string {
+#ifdef TW_STORE_BUILD
+      return "{\"status\":\"store\"}";
+#else
+      std::string latest = app::latest_version();
+      std::string current = app::installed_version();
+      if (latest.empty()) return "{\"status\":\"failed\"}";
+      if (!current.empty() && app::compare_versions(current, latest) >= 0) {
+        return "{\"status\":\"up_to_date\",\"version\":\"" + current + "\"}";
+      }
+      std::thread([latest]() {
+        wchar_t tmp[MAX_PATH] = {};
+        DWORD n = GetTempPathW(MAX_PATH, tmp);
+        std::wstring path = std::wstring(tmp, n) + L"WoliumSetup_update.exe";
+        if (!app::http_download(L"https://github.com/arturwo1/trackwolium/releases/latest/download/WoliumSetup.exe", path, 1024 * 1024)) return;
+        std::wstring marker = app::userdata(L"update_silent");
+        {
+          std::ofstream out(std::filesystem::path(marker), std::ios::binary | std::ios::trunc);
+          out << latest;
+        }
+        std::wstring cmd = L"\"" + path + L"\" --silent \"" + app::exe_dir() + L"\" --background";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(path.c_str(), &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+          CloseHandle(pi.hThread);
+          CloseHandle(pi.hProcess);
+        } else {
+          DeleteFileW(marker.c_str());
+        }
+      }).detach();
+      return "{\"status\":\"started\",\"version\":\"" + latest + "\"}";
+#endif
+    };
+    p2p_bg.set_config(std::move(pcfg));
+  }
   tw::PresenceQueue presence;
   app::DiscordProxy proxy(presence);
   std::unique_ptr<tw::SqliteStore> presence_db;
@@ -287,11 +337,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   attach_guard(orphan);
   bool allowed = true;
   bool is_paused = false;
+  bool was_ui_open = false;
   ULONGLONG last_check = 0;
   HANDLE waits[2] = {stop, flush};
   for (;;) {
     ULONGLONG now = GetTickCount64();
     heartbeat.beat();
+    bool ui_open = app::ui_window_open();
+    if (was_ui_open && !ui_open) last_check = 0;
+    was_ui_open = ui_open;
     if (now - last_check >= 4000 || last_check == 0) {
       allowed = app::consent_given();
       is_paused = app::paused();
@@ -312,6 +366,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
       }
       if (app::flag(L"localapi")) api.start();
       else api.stop();
+      if (!opt.no_db && !ui_open && tw::p2p_should_run(tw::to_utf8(app::data_dir()), 0, false)) p2p_bg.start();
+      else p2p_bg.stop();
       if (app::flag(L"discordrpc")) proxy.start();
       else if (proxy.running()) proxy.stop();
       const char* rs = proxy.state() == 3 ? "active" : (proxy.state() == 2 ? "busy" : (proxy.state() == 1 ? "listening" : "off"));
@@ -339,6 +395,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   }
 
   api.stop();
+  p2p_bg.stop();
   proxy.stop();
   orphan_hide();
   engine.finish();

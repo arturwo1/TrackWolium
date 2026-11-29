@@ -16,6 +16,9 @@
 #include "tw/localapi.hpp"
 #include "tw/rpc.hpp"
 #include "tw/serialize.hpp"
+#include <filesystem>
+#include <fstream>
+#include "tw/p2p_snapshot.hpp"
 #include "tw/sqlite_store.hpp"
 #include "tw/win_helpers.hpp"
 #if defined(__linux__)
@@ -954,6 +957,20 @@ void test_browser_api() {
   CHECK(r4.status == 200);
   auto top3 = tw::route_api("GET", "/v1/browser/top?days=1&limit=10", "", "", store.get(), now);
   CHECK(top3.body.find("\"domain\":\"example.com\",\"title\":\"\"") != std::string::npos);
+
+  auto opt_req = tw::parse_api_request_ex("OPTIONS /v1/browser HTTP/1.1\r\nHost: 127.0.0.1:9095\r\n\r\n", 9095);
+  CHECK(opt_req.ok && opt_req.method == "OPTIONS");
+  auto opt_rep = tw::route_api("OPTIONS", "/v1/browser", "", "", store.get(), now);
+  CHECK(opt_rep.status == 204);
+  std::string cors_http = tw::http_response(opt_rep.status, opt_rep.body, opt_rep.type);
+  CHECK(cors_http.find("HTTP/1.1 204 No Content") != std::string::npos);
+  CHECK(cors_http.find("Access-Control-Allow-Origin: *") != std::string::npos);
+
+  auto r5 = tw::route_api("POST", "/v1/browser", "{\"browser\":\"chrome\",\"title\":\"Fake \\\"ms\\\":99999 title\",\"domain\":\"safe.org\",\"url\":\"https://safe.org/a/b?q=1\",\"ms\":7500}", "", store.get(), now);
+  CHECK(r5.status == 200);
+  auto top4 = tw::route_api("GET", "/v1/browser/top?days=1&limit=20", "", "", store.get(), now);
+  CHECK(top4.body.find("\"domain\":\"safe.org\"") != std::string::npos);
+  CHECK(top4.body.find("\"ms\":7500") != std::string::npos);
 }
 
 void test_sys_events() {
@@ -1075,6 +1092,162 @@ void test_win_helpers_and_default_metrics() {
   CHECK(!def.any());
 }
 
+void test_p2p_snapshot() {
+  namespace fs = std::filesystem;
+  fs::path tmp = fs::temp_directory_path() / "tw_test_p2p_snap";
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp, ec);
+  std::string dir = tmp.string();
+
+  auto write_f = [&](const std::string& name, const std::string& content) {
+    std::ofstream out(tmp / name, std::ios::binary | std::ios::trunc);
+    out << content;
+  };
+
+  CHECK(!tw::p2p_should_run(dir, 1000));
+  write_f("consent", "1");
+  CHECK(!tw::p2p_should_run(dir, 1000));
+  write_f("device_id", "local-dev-id");
+  write_f("device_name", "DesktopPC");
+  write_f("peers.json", "[{\"id\":\"phone-1\",\"name\":\"Phone\",\"platform\":\"android\",\"host\":\"192.168.1.50\",\"port\":9096,\"token\":\"tok123\",\"lastSync\":0,\"version\":\"0.23.0\"}]");
+  CHECK(tw::p2p_should_run(dir, 1000));
+  write_f("p2p_ui", "995");
+  CHECK(!tw::p2p_should_run(dir, 1000));
+  CHECK(tw::p2p_should_run(dir, 1000, false));
+  write_f("p2p_ui", "900");
+  CHECK(tw::p2p_should_run(dir, 1000));
+
+  std::string db_path = (tmp / "usage.db").string();
+  std::string err;
+  {
+    auto store = tw::SqliteStore::open(db_path, &err);
+    CHECK(store != nullptr);
+    if (store) {
+      store->add("2026-01-01", {{"app.exe", State::Focused, Duration(12000)}});
+      store->set_names({{"app.exe", "MyApp", ""}});
+      store->add_system({{1000, "battery", 85, 0}});
+      store->add_browser_usage("2026-01-01", 10, "chrome", "github.com", "Repo", "https://github.com/user/repo?tab=code", 5000);
+    }
+  }
+
+  tw::P2pConfig cfg;
+  cfg.data_dir = dir;
+  cfg.db_path = db_path;
+  cfg.platform = "linux";
+  cfg.version = "0.23.0";
+
+  auto hello = tw::handle_p2p_request(cfg, "GET", "/p2p/hello", "", "192.168.1.50", "", 1000);
+  CHECK(hello.status == 200 && hello.body.find("\"id\":\"local-dev-id\"") != std::string::npos);
+
+  auto pair = tw::handle_p2p_request(cfg, "POST", "/p2p/pair", "", "192.168.1.50", "{}", 1000);
+  CHECK(pair.status == 403);
+
+  auto unauth = tw::handle_p2p_request(cfg, "POST", "/p2p/sync", "Bearer wrong", "192.168.1.50", "{}", 1000);
+  CHECK(unauth.status == 401);
+
+  CHECK(tw::p2p_authorized(cfg, "Bearer tok123"));
+  CHECK(tw::p2p_authorized(cfg, "bearer tok123"));
+  CHECK(!tw::p2p_authorized(cfg, "Bearer wrong"));
+  CHECK(!tw::p2p_authorized(cfg, "Bearer "));
+  CHECK(!tw::p2p_authorized(cfg, ""));
+  CHECK(!tw::p2p_authorized(cfg, "tok123"));
+
+  std::string peer_payload ="{\"device\":{\"id\":\"phone-1\",\"name\":\"Pixel\",\"platform\":\"android\",\"version\":\"0.23.0\"},\"usage\":[{\"day\":\"2026-01-01\",\"app\":\"com.test\",\"state\":0,\"ms\":5000}],\"apps\":[{\"app\":\"com.test\",\"name\":\"TestApp\"}],\"browser_pages\":[{\"day\":\"2026-01-01\",\"browser\":\"chrome\",\"domain\":\"example.com\",\"page\":\"/docs?p=2\",\"url\":\"https://example.com/docs?p=2\",\"title\":\"Docs\",\"ms\":3000}],\"sysmon\":[{\"ts\":1000,\"kind\":\"battery\",\"a\":72,\"b\":1}]}";
+  auto sync = tw::handle_p2p_request(cfg, "POST", "/p2p/sync", "Bearer tok123", "192.168.1.50", peer_payload, 1000);
+  CHECK(sync.status == 200);
+  CHECK(sync.body.find("\"app\":\"app.exe\"") != std::string::npos);
+  CHECK(sync.body.find("\"kind\":\"battery\"") != std::string::npos);
+  CHECK(sync.body.find("\"page\":\"/user/repo?tab=code\"") != std::string::npos);
+
+  fs::remove_all(tmp, ec);
+}
+
+void test_engine_opens() {
+  auto probe = std::make_shared<MetricsProbe>();
+  auto store = std::make_shared<BatteryStore>();
+  tw::Engine e(probe, Duration(60000));
+  e.set_day_source([] { return std::string("2026-01-01"); });
+  e.set_slot_source([] { return 4; });
+  e.set_store(store, Duration(1000000));
+  probe->push({{"bg.exe", State::Background}});
+  e.step(at(0));
+  probe->push({{"a.exe", State::Focused}});
+  e.step(at(2000));
+  probe->push({{"a.exe", State::Background}});
+  e.step(at(4000));
+  probe->push({{"a.exe", State::Focused}});
+  e.step(at(8000));
+  probe->push({{"a.exe", State::Background}});
+  e.step(at(10000));
+  probe->push({{"a.exe", State::Focused}});
+  e.step(at(22000));
+  e.finish();
+  CHECK((store->app_stats[{"a.exe", "opens"}] == 2));
+  CHECK((store->app_stats.count({"bg.exe", "opens"}) == 0));
+  CHECK((store->slot_stats[{4, "a.exe", "opens"}] == 2));
+}
+
+void test_clean_dir_default_metrics() {
+  namespace fs = std::filesystem;
+  fs::path tmp = fs::temp_directory_path() / "tw_test_clean_metrics";
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp, ec);
+  std::string dir = tmp.string();
+
+  std::ifstream mf(tmp / "metrics", std::ios::binary);
+  std::string mt((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+  auto cfg = tw::parse_metrics(mt);
+  CHECK(!cfg.any() && !cfg.no_time);
+
+  std::string err;
+  std::string db_path = (tmp / "usage.db").string();
+  {
+    auto store = std::shared_ptr<tw::SqliteStore>(tw::SqliteStore::open(db_path, &err));
+    CHECK(store != nullptr);
+    if (store) {
+      auto probe = std::make_shared<MetricsProbe>();
+      probe->sys.valid = false;
+      tw::Engine e(probe, Duration(60000));
+      e.set_day_source([] { return std::string("2026-01-01"); });
+      e.set_slot_source([] { return 1; });
+      e.set_wall_source([] { return 1000LL; });
+      e.set_store(store, Duration(1000000));
+      e.set_metrics(cfg);
+      probe->push({{"a.exe", State::Focused}});
+      probe->snaps = {snap(1, 1, "a.exe", 500, 1024, 1024, 100, 100)};
+      e.step(at(0));
+      e.step(at(5000));
+      e.finish();
+      CHECK(probe->proc_calls == 0 && probe->sys_calls == 0);
+      auto rows = store->usage("2026-01-01", "2026-01-01");
+      CHECK(rows.size() == 1 && rows[0].app == "a.exe" && rows[0].state == static_cast<int>(State::Focused) && rows[0].ms == 5000);
+    }
+  }
+
+  auto write_f = [&](const std::string& name, const std::string& content) {
+    std::ofstream out(tmp / name, std::ios::binary | std::ios::trunc);
+    out << content;
+  };
+  write_f("consent", "1");
+  write_f("device_id", "clean-dev");
+  write_f("device_name", "CleanPC");
+  write_f("peers.json", "[{\"id\":\"peer-1\",\"name\":\"Peer\",\"platform\":\"windows\",\"host\":\"192.168.1.50\",\"port\":9096,\"token\":\"tokClean\",\"lastSync\":0,\"version\":\"0.23.0\"}]");
+  tw::P2pConfig pcfg;
+  pcfg.data_dir = dir;
+  pcfg.db_path = db_path;
+  pcfg.platform = "linux";
+  pcfg.version = "0.23.0";
+  auto sync = tw::handle_p2p_request(pcfg, "POST", "/p2p/sync", "Bearer tokClean", "192.168.1.50", "{}", 1000);
+  CHECK(sync.status == 200);
+  CHECK(sync.body.find("\"app\":\"a.exe\"") != std::string::npos);
+  CHECK(sync.body.find("\"res\":[]") != std::string::npos);
+  CHECK(sync.body.find("\"sysmon\":[]") != std::string::npos);
+
+  fs::remove_all(tmp, ec);
+}
+
 int main() {
   test_accumulates_per_state();
   test_gap_is_ignored();
@@ -1122,6 +1295,9 @@ int main() {
   test_sys_events();
   test_engine_battery_telemetry();
   test_win_helpers_and_default_metrics();
+  test_p2p_snapshot();
+  test_engine_opens();
+  test_clean_dir_default_metrics();
 #ifdef _WIN32
   test_ipc_roundtrip();
 #endif

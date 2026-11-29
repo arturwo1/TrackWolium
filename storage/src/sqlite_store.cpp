@@ -49,6 +49,40 @@ bool is_bad_browser_title(const std::string& title, const std::string& domain) {
   return false;
 }
 
+std::string utf8_cut(const std::string& s, std::size_t max_bytes) {
+  if (s.size() <= max_bytes) return s;
+  std::size_t cut = max_bytes;
+  while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) --cut;
+  return s.substr(0, cut);
+}
+
+std::string normalize_browser_page(const std::string& url) {
+  if (url.empty()) return "/";
+  std::string s = url;
+  std::size_t hash = s.find('#');
+  if (hash != std::string::npos) s.resize(hash);
+  std::string ls = lower_ascii(s);
+  std::size_t pos = 0;
+  if (ls.rfind("https://", 0) == 0) pos = 8;
+  else if (ls.rfind("http://", 0) == 0) pos = 7;
+  if (pos > 0) {
+    std::size_t sl = s.find('/', pos);
+    std::size_t qm = s.find('?', pos);
+    if (sl != std::string::npos && (qm == std::string::npos || sl < qm)) {
+      s = s.substr(sl);
+    } else if (qm != std::string::npos) {
+      s = "/" + s.substr(qm);
+    } else {
+      s = "/";
+    }
+  } else if (s.empty() || s[0] != '/') {
+    return "/";
+  }
+  while (s.size() > 1 && s[0] == '/' && s[1] == '/') s.erase(s.begin());
+  if (s.empty()) return "/";
+  return utf8_cut(s, 512);
+}
+
 }
 
 SqliteStore::SqliteStore(sqlite3* db) : db_(db) {}
@@ -90,6 +124,7 @@ std::unique_ptr<SqliteStore> SqliteStore::open(const std::string& utf8_path, std
       "CREATE TABLE IF NOT EXISTS sys_events(ts INTEGER NOT NULL, kind TEXT NOT NULL, duration_ms INTEGER NOT NULL DEFAULT 0, extra TEXT NOT NULL DEFAULT '', PRIMARY KEY(ts, kind)) WITHOUT ROWID;"
       "CREATE TABLE IF NOT EXISTS apps(app TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL DEFAULT '') WITHOUT ROWID;"
       "CREATE TABLE IF NOT EXISTS browser_usage(day TEXT NOT NULL, browser TEXT NOT NULL, domain TEXT NOT NULL, ms INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', PRIMARY KEY(day, browser, domain)) WITHOUT ROWID;"
+      "CREATE TABLE IF NOT EXISTS browser_pages(day TEXT NOT NULL, browser TEXT NOT NULL, domain TEXT NOT NULL, page TEXT NOT NULL, url TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', ms INTEGER NOT NULL, PRIMARY KEY(day, browser, domain, page)) WITHOUT ROWID;"
       "CREATE TABLE IF NOT EXISTS browser_timeline(day TEXT NOT NULL, slot INTEGER NOT NULL, browser TEXT NOT NULL, domain TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', ms INTEGER NOT NULL, PRIMARY KEY(day, slot, browser, domain)) WITHOUT ROWID;";
   if (!exec(db, schema, error)) {
     sqlite3_close(db);
@@ -609,6 +644,32 @@ bool SqliteStore::add_browser_usage(const std::string& day, int slot, const std:
   bool ok = sqlite3_step(st) == SQLITE_DONE;
   if (!ok) last_error_ = sqlite3_errmsg(db_);
   sqlite3_finalize(st);
+  if (ok) {
+    std::string page = normalize_browser_page(url);
+    const char* psql =
+        "INSERT INTO browser_pages(day, browser, domain, page, url, title, ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7) "
+        "ON CONFLICT(day, browser, domain, page) DO UPDATE SET ms = ms + excluded.ms, "
+        "url = CASE WHEN excluded.url != '' THEN excluded.url ELSE browser_pages.url END, "
+        "title = CASE WHEN excluded.title != '' THEN excluded.title ELSE browser_pages.title END";
+    sqlite3_stmt* pst = nullptr;
+    if (sqlite3_prepare_v2(db_, psql, -1, &pst, nullptr) != SQLITE_OK) {
+      last_error_ = sqlite3_errmsg(db_);
+      ok = false;
+    } else {
+      sqlite3_bind_text(pst, 1, day.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(pst, 2, browser.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(pst, 3, domain.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(pst, 4, page.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(pst, 5, url.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(pst, 6, clean_t.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int64(pst, 7, static_cast<sqlite3_int64>(ms));
+      if (sqlite3_step(pst) != SQLITE_DONE) {
+        last_error_ = sqlite3_errmsg(db_);
+        ok = false;
+      }
+      sqlite3_finalize(pst);
+    }
+  }
   if (ok && slot >= 0 && slot < 288) {
     const char* tsql =
         "INSERT INTO browser_timeline(day, slot, browser, domain, title, ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6) "

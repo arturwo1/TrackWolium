@@ -322,8 +322,6 @@ class UsageBridge {
 
   Future<void> setApiService(bool on) async => _channel.invokeMethod('apiService', {'on': on});
 
-  Future<void> setP2pService(bool on) async => _channel.invokeMethod('p2pService', {'on': on});
-
   Future<void> setCrashLogs(bool on) async => _channel.invokeMethod('setCrashLogs', {'on': on});
 
   Future<bool> getCrashLogs() async => (await _channel.invokeMethod<bool>('getCrashLogs')) ?? true;

@@ -108,6 +108,9 @@ private:
   bool sys_started_ = false;
   TimePoint last_flush_{};
   bool flush_started_ = false;
+  std::set<std::string> prev_open_apps_;
+  std::map<std::string, TimePoint> last_open_at_;
+  bool open_tracking_started_ = false;
 };
 
 }

@@ -139,7 +139,7 @@ class ApiService : Service() {
       } else ""
       val method = parts.firstOrNull() ?: ""
       val response = when {
-        parts.size < 3 || (method != "GET" && method != "POST") || !parts[2].startsWith("HTTP/1.") || (host != "127.0.0.1:$PORT" && host != "localhost:$PORT") ->
+        parts.size < 3 || (method != "GET" && method != "POST" && method != "OPTIONS") || !parts[2].startsWith("HTTP/1.") || (host != "127.0.0.1:$PORT" && host != "localhost:$PORT") ->
           http(400, "{\"error\":\"bad request\"}")
         else -> route(method, parts[1], reqBody)
       }
@@ -218,6 +218,7 @@ class ApiService : Service() {
     if (path.length > 1 && path.endsWith("/")) path = path.dropLast(1)
     val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
     val now = System.currentTimeMillis()
+    if (method == "OPTIONS") return http(204, "", "text/plain; charset=utf-8")
     if (method == "POST") {
       if (path != "/v1/browser") return http(404, "{\"error\":\"not found\"}")
       return try {
@@ -250,14 +251,20 @@ class ApiService : Service() {
             db.enableWriteAheadLogging()
             db.execSQL("CREATE TABLE IF NOT EXISTS browser_usage(day TEXT NOT NULL, browser TEXT NOT NULL, domain TEXT NOT NULL, ms INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', PRIMARY KEY(day, browser, domain)) WITHOUT ROWID")
             db.execSQL("CREATE TABLE IF NOT EXISTS browser_timeline(day TEXT NOT NULL, slot INTEGER NOT NULL, browser TEXT NOT NULL, domain TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', ms INTEGER NOT NULL, PRIMARY KEY(day, slot, browser, domain)) WITHOUT ROWID")
+            db.execSQL("CREATE TABLE IF NOT EXISTS browser_pages(day TEXT NOT NULL, browser TEXT NOT NULL, domain TEXT NOT NULL, page TEXT NOT NULL, url TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', ms INTEGER NOT NULL, PRIMARY KEY(day, browser, domain, page)) WITHOUT ROWID")
             try { db.execSQL("ALTER TABLE browser_usage ADD COLUMN title TEXT NOT NULL DEFAULT ''") } catch (_: Exception) {}
             try { db.execSQL("ALTER TABLE browser_usage ADD COLUMN url TEXT NOT NULL DEFAULT ''") } catch (_: Exception) {}
             try { db.execSQL("ALTER TABLE browser_timeline ADD COLUMN title TEXT NOT NULL DEFAULT ''") } catch (_: Exception) {}
+            val page = normalizeBrowserPage(url)
             db.beginTransaction()
             try {
               db.execSQL(
                 "INSERT INTO browser_usage(day, browser, domain, ms, title, url) VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(day, browser, domain) DO UPDATE SET ms = ms + excluded.ms, title = CASE WHEN excluded.title != '' THEN excluded.title ELSE browser_usage.title END, url = CASE WHEN excluded.url != '' THEN excluded.url ELSE browser_usage.url END",
                 arrayOf<Any>(day, browser, domain, ms, title, url)
+              )
+              db.execSQL(
+                "INSERT INTO browser_pages(day, browser, domain, page, url, title, ms) VALUES(?, ?, ?, ?, ?, ?, ?) ON CONFLICT(day, browser, domain, page) DO UPDATE SET ms = ms + excluded.ms, url = CASE WHEN excluded.url != '' THEN excluded.url ELSE browser_pages.url END, title = CASE WHEN excluded.title != '' THEN excluded.title ELSE browser_pages.title END",
+                arrayOf<Any>(day, browser, domain, page, url, title, ms)
               )
               db.execSQL(
                 "INSERT INTO browser_timeline(day, slot, browser, domain, title, ms) VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(day, slot, browser, domain) DO UPDATE SET ms = ms + excluded.ms, title = CASE WHEN excluded.title != '' THEN excluded.title ELSE browser_timeline.title END",
@@ -395,14 +402,39 @@ class ApiService : Service() {
     return http(404, "{\"error\":\"not found\"}")
   }
 
+  private fun normalizeBrowserPage(rawUrl: String): String {
+    if (rawUrl.isEmpty()) return "/"
+    var s = rawUrl.substringBefore('#')
+    val ls = s.lowercase(Locale.ROOT)
+    val pos = when {
+      ls.startsWith("https://") -> 8
+      ls.startsWith("http://") -> 7
+      else -> 0
+    }
+    s = if (pos > 0) {
+      val sl = s.indexOf('/', pos)
+      val qm = s.indexOf('?', pos)
+      when {
+        sl >= 0 && (qm < 0 || sl < qm) -> s.substring(sl)
+        qm >= 0 -> "/" + s.substring(qm)
+        else -> "/"
+      }
+    } else if (!s.startsWith("/")) {
+      return "/"
+    }
+    while (s.length > 1 && s.startsWith("//")) s = s.substring(1)
+    return if (s.isEmpty()) "/" else s.take(512)
+  }
+
   private fun http(status: Int, body: String, type: String = "application/json; charset=utf-8"): String {
     val text = when (status) {
       200 -> "OK"
+      204 -> "No Content"
       404 -> "Not Found"
       else -> "Bad Request"
     }
     val bytes = body.toByteArray(Charsets.UTF_8).size
-    return "HTTP/1.1 $status $text\r\nContent-Type: $type\r\nContent-Length: $bytes\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n$body"
+    return "HTTP/1.1 $status $text\r\nContent-Type: $type\r\nContent-Length: $bytes\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n$body"
   }
 
   private fun esc(s: String): String {

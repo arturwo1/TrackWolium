@@ -1,6 +1,8 @@
 package __PACKAGE__
 
 import android.Manifest
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -9,6 +11,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.Bundle
 import android.provider.Settings
+import android.view.accessibility.AccessibilityManager
 import androidx.core.content.FileProvider
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -57,13 +60,9 @@ class MainActivity : FlutterActivity() {
   override fun onResume() {
     super.onResume()
     try {
-      P2pService.apply(applicationContext, false)
+      Sync.refreshChannels(applicationContext)
     } catch (_: Exception) {
     }
-  }
-
-  override fun onStop() {
-    super.onStop()
   }
 
   override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -113,9 +112,21 @@ class MainActivity : FlutterActivity() {
         }
         "hasBrowserAccess" -> {
           val on = try {
-            val enabled = Settings.Secure.getInt(contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0) == 1
-            val list = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: ""
-            enabled && (list.contains("$packageName/${BrowserService::class.java.name}") || list.contains("$packageName/.BrowserService"))
+            val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+            val fromManager = am?.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)?.any { info ->
+              val si = info.resolveInfo?.serviceInfo
+              si != null && si.packageName == packageName && si.name == BrowserService::class.java.name
+            } ?: false
+            if (fromManager) {
+              true
+            } else {
+              val enabled = Settings.Secure.getInt(contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0) == 1
+              val list = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: ""
+              val target = ComponentName(packageName, BrowserService::class.java.name)
+              enabled && list.split(':').any { entry ->
+                ComponentName.unflattenFromString(entry.trim()) == target
+              }
+            }
           } catch (_: Exception) {
             false
           }
@@ -225,15 +236,6 @@ class MainActivity : FlutterActivity() {
           var outcome = "ok"
           try {
             ApiService.apply(applicationContext, call.argument<Boolean>("on") ?: false)
-          } catch (ex: Exception) {
-            outcome = "error: " + ex.toString()
-          }
-          result.success(outcome)
-        }
-        "p2pService" -> {
-          var outcome = "ok"
-          try {
-            P2pService.apply(applicationContext, call.argument<Boolean>("on") ?: false)
           } catch (ex: Exception) {
             outcome = "error: " + ex.toString()
           }

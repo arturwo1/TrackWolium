@@ -283,6 +283,7 @@ int main(int argc, char** argv) {
     }
   }
   app::LocalApi api;
+  app::P2pBackgroundServer p2p_bg;
   tw::PresenceQueue presence;
   app::DiscordProxy proxy(presence);
   std::unique_ptr<tw::SqliteStore> presence_db;
@@ -296,6 +297,38 @@ int main(int argc, char** argv) {
 
   const std::string flush_file = runtime + "/flush";
   const std::string bin_dir = exe_dir();
+  {
+    tw::P2pConfig pcfg;
+    pcfg.data_dir = data;
+    pcfg.db_path = opt.db.empty() ? data + "/usage.db" : opt.db;
+#ifdef __APPLE__
+    pcfg.platform = "macos";
+#else
+    pcfg.platform = "linux";
+#endif
+    {
+      std::ifstream vf(bin_dir + "/version.txt");
+      std::getline(vf, pcfg.version);
+      while (!pcfg.version.empty() && (pcfg.version.back() == '\r' || pcfg.version.back() == '\n' || pcfg.version.back() == ' ')) {
+        pcfg.version.pop_back();
+      }
+    }
+    char hbuf[256] = {};
+    if (gethostname(hbuf, sizeof(hbuf) - 1) == 0) pcfg.default_name = hbuf;
+#ifdef TW_STORE_BUILD
+    pcfg.store_build = true;
+#endif
+    pcfg.update_trigger = [bin_dir]() -> std::string {
+#ifdef TW_STORE_BUILD
+      return "{\"status\":\"store\"}";
+#else
+      if (bin_dir.empty() || !exists(bin_dir + "/update-check.sh")) return "{\"status\":\"disabled\"}";
+      run_update_check(bin_dir);
+      return "{\"status\":\"started\"}";
+#endif
+    };
+    p2p_bg.set_config(std::move(pcfg));
+  }
   auto next_check = std::chrono::steady_clock::now() + std::chrono::seconds(90);
   auto last_wall = std::chrono::system_clock::now();
   auto last_steady = std::chrono::steady_clock::now();
@@ -323,6 +356,8 @@ int main(int argc, char** argv) {
       }
       if (exists(data + "/localapi")) api.start();
       else api.stop();
+      if (!opt.no_db && tw::p2p_should_run(data)) p2p_bg.start();
+      else p2p_bg.stop();
       if (exists(data + "/discordrpc")) proxy.start();
       else if (proxy.running()) proxy.stop();
       const char* rs = proxy.state() == 3 ? "active" : (proxy.state() == 2 ? "busy" : (proxy.state() == 1 ? "listening" : "off"));
@@ -365,6 +400,7 @@ int main(int argc, char** argv) {
   }
 #endif
   api.stop();
+  p2p_bg.stop();
   proxy.stop();
   engine.finish();
   fs::remove(runtime + "/live", ec);

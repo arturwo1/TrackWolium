@@ -31,7 +31,10 @@ A per-process tracker computes deltas per PID every 10 seconds, results are summ
 
 ## Cross-device LAN P2P sync & Android workers
 
-- Paired devices exchange signed snapshots over LAN (port `9096`), storing peer data in `remote_*` tables (`remote_usage`, `remote_timeline`, `remote_apps`, `remote_browser_usage`, `remote_browser_timeline`, `remote_day_stats`, `remote_app_stats`, `remote_slot_stats`, `remote_res`, `remote_sysmon`, `remote_afk`, `remote_sys_events`).
+- Paired devices exchange snapshots over LAN (port `9096`), authenticated with a per-peer bearer token, storing peer data in `remote_*` tables (`remote_usage`, `remote_timeline`, `remote_apps`, `remote_browser_usage`, `remote_browser_timeline`, `remote_day_stats`, `remote_app_stats`, `remote_slot_stats`, `remote_res`, `remote_sysmon`, `remote_afk`, `remote_sys_events`).
+- On desktop the core process serves the same P2P endpoints while the UI is closed (the UI window is detected natively on Windows; on Linux and macOS the UI writes a `p2p_ui` heartbeat every 5 seconds). The UI serves them while it is open.
+- The background server accepts at most 8 KB of request body from unauthenticated clients, 64 MB from paired peers, and 16 simultaneous connections.
+- A phone that is closed or asleep cannot be reached from a computer without a persistent foreground service, which Wolium deliberately does not run. The phone pulls from the computer instead, through `SyncWorker` and when the app is opened.
 - On Android, `SyncWorker` handles periodic background collection and silent LAN P2P sync without keeping a persistent foreground P2P notification when the app is in the background.
 - Browser website tracking uses `extensions/wolium-browser/` on desktop (`POST /v1/browser`) and an optional `BrowserService` (`AccessibilityService`) on Android, normalizing clean page titles separately from URLs.
 

@@ -15,32 +15,76 @@
 
 namespace app {
 
+inline void set_tls_protocols(HINTERNET session) {
+  DWORD protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+#ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+  protos |= WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+#endif
+  if (!WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos, sizeof(protos))) {
+    protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+    WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos, sizeof(protos));
+  }
+}
+
+inline std::wstring resolve_redirect_url(const std::wstring& host, INTERNET_SCHEME scheme, INTERNET_PORT port, const std::wstring& cur_path, const std::wstring& loc) {
+  if (loc.rfind(L"http://", 0) == 0 || loc.rfind(L"https://", 0) == 0) return loc;
+  std::wstring sch = scheme == INTERNET_SCHEME_HTTPS ? L"https" : L"http";
+  if (loc.rfind(L"//", 0) == 0) return sch + L":" + loc;
+  std::wstring base = sch + L"://" + host;
+  bool def_port = (scheme == INTERNET_SCHEME_HTTPS && port == 443) || (scheme == INTERNET_SCHEME_HTTP && port == 80);
+  if (!def_port && port > 0) base += L":" + std::to_wstring(port);
+  if (!loc.empty() && loc[0] == L'/') return base + loc;
+  size_t qm = cur_path.find(L'?');
+  std::wstring p = qm == std::wstring::npos ? cur_path : cur_path.substr(0, qm);
+  size_t sl = p.find_last_of(L'/');
+  std::wstring dir = sl == std::wstring::npos ? L"/" : p.substr(0, sl + 1);
+  return base + dir + loc;
+}
+
 inline bool http_get(const std::wstring& url, std::string& out) {
-  URL_COMPONENTSW uc{};
-  uc.dwStructSize = sizeof(uc);
-  wchar_t host[256] = {};
-  wchar_t path[2048] = {};
-  uc.lpszHostName = host;
-  uc.dwHostNameLength = 256;
-  uc.lpszUrlPath = path;
-  uc.dwUrlPathLength = 2048;
-  if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return false;
   HINTERNET session = WinHttpOpen(L"Wolium", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   if (!session) return false;
-  WinHttpSetTimeouts(session, 8000, 8000, 10000, 15000);
+  set_tls_protocols(session);
+  WinHttpSetTimeouts(session, 10000, 10000, 15000, 30000);
+  std::wstring cur = url;
   bool ok = false;
-  HINTERNET con = WinHttpConnect(session, host, uc.nPort, 0);
-  if (con) {
+  for (int hop = 0; hop < 8; ++hop) {
+    URL_COMPONENTSW uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[256] = {};
+    wchar_t path[4096] = {};
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = 4096;
+    if (!WinHttpCrackUrl(cur.c_str(), 0, 0, &uc)) break;
+    HINTERNET con = WinHttpConnect(session, host, uc.nPort, 0);
+    if (!con) break;
     DWORD flags = uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
     HINTERNET req = WinHttpOpenRequest(con, L"GET", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    bool redirect = false;
+    std::wstring next_url;
     if (req) {
+      DWORD disable = WINHTTP_DISABLE_REDIRECTS;
+      WinHttpSetOption(req, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable));
       const wchar_t* headers = L"Accept: application/vnd.github+json\r\n";
       if (WinHttpSendRequest(req, headers, static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(req, nullptr)) {
         DWORD code = 0;
         DWORD size = sizeof(code);
         WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &code, &size, WINHTTP_NO_HEADER_INDEX);
-        if (code == 200) {
+        if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+          std::vector<wchar_t> loc(4096, 0);
+          DWORD loc_sz = static_cast<DWORD>(loc.size() * sizeof(wchar_t));
+          if (WinHttpQueryHeaders(req, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, loc.data(), &loc_sz, WINHTTP_NO_HEADER_INDEX)) {
+            std::wstring lw(loc.data());
+            if (!lw.empty()) {
+              next_url = resolve_redirect_url(host, uc.nScheme, uc.nPort, path, lw);
+              redirect = true;
+            }
+          }
+        } else if (code == 200) {
           ok = true;
+          out.clear();
           char buf[8192];
           DWORD got = 0;
           while (WinHttpReadData(req, buf, sizeof(buf), &got) && got > 0) out.append(buf, got);
@@ -49,59 +93,82 @@ inline bool http_get(const std::wstring& url, std::string& out) {
       WinHttpCloseHandle(req);
     }
     WinHttpCloseHandle(con);
+    if (!redirect) break;
+    cur = next_url;
   }
   WinHttpCloseHandle(session);
   return ok;
 }
 
 inline bool http_download(const std::wstring& url, const std::wstring& target, unsigned long long min_size) {
-  URL_COMPONENTSW uc{};
-  uc.dwStructSize = sizeof(uc);
-  wchar_t host[256] = {};
-  wchar_t path[2048] = {};
-  uc.lpszHostName = host;
-  uc.dwHostNameLength = 256;
-  uc.lpszUrlPath = path;
-  uc.dwUrlPathLength = 2048;
-  if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return false;
   HINTERNET session = WinHttpOpen(L"Wolium", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   if (!session) return false;
-  WinHttpSetTimeouts(session, 10000, 10000, 20000, 30000);
+  set_tls_protocols(session);
+  WinHttpSetTimeouts(session, 15000, 15000, 30000, 180000);
   std::wstring part = target + L".part";
+  std::wstring cur = url;
   bool ok = false;
-  HINTERNET con = WinHttpConnect(session, host, uc.nPort, 0);
-  if (con) {
+  for (int hop = 0; hop < 8; ++hop) {
+    URL_COMPONENTSW uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[256] = {};
+    wchar_t path[4096] = {};
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = 4096;
+    if (!WinHttpCrackUrl(cur.c_str(), 0, 0, &uc)) break;
+    HINTERNET con = WinHttpConnect(session, host, uc.nPort, 0);
+    if (!con) break;
     DWORD flags = uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
     HINTERNET req = WinHttpOpenRequest(con, L"GET", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    bool redirect = false;
+    std::wstring next_url;
     if (req) {
+      DWORD disable = WINHTTP_DISABLE_REDIRECTS;
+      WinHttpSetOption(req, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable));
       if (WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(req, nullptr)) {
         DWORD code = 0;
         DWORD size = sizeof(code);
         WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &code, &size, WINHTTP_NO_HEADER_INDEX);
-        wchar_t lenText[32] = {};
-        DWORD lenSize = sizeof(lenText);
-        unsigned long long expected = 0;
-        if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, lenText, &lenSize, WINHTTP_NO_HEADER_INDEX)) expected = _wcstoui64(lenText, nullptr, 10);
-        FILE* f = nullptr;
-        if (code == 200 && _wfopen_s(&f, part.c_str(), L"wb") == 0 && f) {
-          unsigned long long got = 0;
-          std::vector<char> buf(65536);
-          DWORD n = 0;
-          bool clean = true;
-          while (WinHttpReadData(req, buf.data(), static_cast<DWORD>(buf.size()), &n) && n > 0) {
-            if (fwrite(buf.data(), 1, n, f) != n) {
-              clean = false;
-              break;
+        if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+          std::vector<wchar_t> loc(4096, 0);
+          DWORD loc_sz = static_cast<DWORD>(loc.size() * sizeof(wchar_t));
+          if (WinHttpQueryHeaders(req, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, loc.data(), &loc_sz, WINHTTP_NO_HEADER_INDEX)) {
+            std::wstring lw(loc.data());
+            if (!lw.empty()) {
+              next_url = resolve_redirect_url(host, uc.nScheme, uc.nPort, path, lw);
+              redirect = true;
             }
-            got += n;
           }
-          fclose(f);
-          ok = clean && got >= min_size && (expected == 0 || got == expected);
+        } else if (code == 200) {
+          wchar_t lenText[32] = {};
+          DWORD lenSize = sizeof(lenText);
+          unsigned long long expected = 0;
+          if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, lenText, &lenSize, WINHTTP_NO_HEADER_INDEX)) expected = _wcstoui64(lenText, nullptr, 10);
+          FILE* f = nullptr;
+          if (_wfopen_s(&f, part.c_str(), L"wb") == 0 && f) {
+            unsigned long long got = 0;
+            std::vector<char> buf(65536);
+            DWORD n = 0;
+            bool clean = true;
+            while (WinHttpReadData(req, buf.data(), static_cast<DWORD>(buf.size()), &n) && n > 0) {
+              if (fwrite(buf.data(), 1, n, f) != n) {
+                clean = false;
+                break;
+              }
+              got += n;
+            }
+            fclose(f);
+            ok = clean && got >= min_size && (expected == 0 || got == expected);
+          }
         }
       }
       WinHttpCloseHandle(req);
     }
     WinHttpCloseHandle(con);
+    if (!redirect) break;
+    cur = next_url;
   }
   WinHttpCloseHandle(session);
   if (ok) ok = MoveFileExW(part.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
@@ -255,12 +322,19 @@ inline std::string latest_version() {
 inline std::string installed_version() {
   std::string out;
   FILE* f = nullptr;
-  if (_wfopen_s(&f, sibling(L"version.txt").c_str(), L"rb") != 0 || !f) return "";
-  char buf[128];
-  size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-  fclose(f);
-  out.assign(buf, n);
-  return trim(out);
+  if (_wfopen_s(&f, sibling(L"version.txt").c_str(), L"rb") == 0 && f) {
+    char buf[128];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    out.assign(buf, n);
+    out = trim(out);
+    if (!out.empty()) return out;
+  }
+#ifdef TW_VERSION_STR
+  return trim(std::string(TW_VERSION_STR));
+#else
+  return "";
+#endif
 }
 
 }

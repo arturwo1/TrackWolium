@@ -188,6 +188,42 @@ class NavItem extends StatelessWidget {
   }
 }
 
+Future<T?> showDragSheet<T>({
+  required BuildContext context,
+  required WidgetBuilder builder,
+  Color backgroundColor = cBg,
+}) {
+  return showModalBottomSheet<T>(
+    context: context,
+    backgroundColor: backgroundColor,
+    isDismissible: true,
+    enableDrag: true,
+    isScrollControlled: true,
+    useSafeArea: true,
+    shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
+    builder: (ctx) => SafeArea(
+      top: false,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Center(
+            child: Container(
+              width: 38,
+              height: 4,
+              margin: const EdgeInsets.only(top: 10, bottom: 6),
+              decoration: BoxDecoration(
+                color: cMuted.withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(99),
+              ),
+            ),
+          ),
+          Flexible(child: builder(ctx)),
+        ],
+      ),
+    ),
+  );
+}
+
 class SelectBox<T> extends StatelessWidget {
   const SelectBox({super.key, required this.value, required this.items, required this.onChanged, this.isExpanded = false});
 
@@ -198,28 +234,24 @@ class SelectBox<T> extends StatelessWidget {
 
   Future<void> _openSheet(BuildContext context) async {
     buzz(0);
-    final picked = await showModalBottomSheet<({T? value})>(
+    final picked = await showDragSheet<({T? value})>(
       context: context,
-      backgroundColor: cBg,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(rLg))),
-      builder: (ctx) => SafeArea(
-        child: ListView(
-          shrinkWrap: true,
-          padding: const EdgeInsets.symmetric(vertical: 8),
-          children: [
-            for (final item in items)
-              ListTile(
-                selected: item.value == value,
-                selectedColor: cPrimary,
-                title: item.child,
-                trailing: item.value == value ? const Icon(Icons.check, size: 18, color: cPrimary) : null,
-                onTap: () {
-                  buzz(0);
-                  Navigator.pop(ctx, (value: item.value));
-                },
-              ),
-          ],
-        ),
+      builder: (ctx) => ListView(
+        shrinkWrap: true,
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        children: [
+          for (final item in items)
+            ListTile(
+              selected: item.value == value,
+              selectedColor: cPrimary,
+              title: item.child,
+              trailing: item.value == value ? const Icon(Icons.check, size: 18, color: cPrimary) : null,
+              onTap: () {
+                buzz(0);
+                Navigator.pop(ctx, (value: item.value));
+              },
+            ),
+        ],
       ),
     );
     if (picked != null) onChanged(picked.value);
@@ -299,19 +331,14 @@ class EllipsisText extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return LayoutBuilder(builder: (context, c) {
-      final effective = DefaultTextStyle.of(context).style.merge(style);
-      final tp = TextPainter(text: TextSpan(text: text, style: effective), maxLines: 1, textDirection: TextDirection.ltr)
-        ..layout(maxWidth: c.maxWidth.isFinite ? c.maxWidth : double.infinity);
-      final w = Text(text, style: style, maxLines: 1, overflow: TextOverflow.ellipsis);
-      if (!tp.didExceedMaxLines) return w;
-      return Tooltip(
-        message: text,
-        triggerMode: Platform.isAndroid ? TooltipTriggerMode.longPress : TooltipTriggerMode.tap,
-        showDuration: const Duration(seconds: 4),
-        waitDuration: const Duration(milliseconds: 250),
-        child: w,
-      );
-    });
+    final w = Text(text, style: style, maxLines: 1, overflow: TextOverflow.ellipsis);
+    if (text.length <= 8) return w;
+    return Tooltip(
+      message: text,
+      triggerMode: Platform.isAndroid ? TooltipTriggerMode.longPress : TooltipTriggerMode.tap,
+      showDuration: const Duration(seconds: 4),
+      waitDuration: const Duration(milliseconds: 250),
+      child: w,
+    );
   }
 }
