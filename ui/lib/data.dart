@@ -1632,22 +1632,32 @@ class Usage {
     }
   }
 
-  List<PresenceRow> presence(DateTime first, int w0, int w1) {
+  List<PresenceRow> presence(DateTime first, int w0, int w1, {bool local = true, List<String> remotes = const []}) {
     final db = _open();
     if (db == null) return [];
     final firstUnix = first.millisecondsSinceEpoch ~/ 1000;
     final args = [firstUnix + w0, firstUnix + w1];
-    try {
-      final rows = db.select('SELECT ts, client_id, name, details, state, raw FROM presence WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts', args);
-      return [for (final r in rows) PresenceRow((r['ts'] as int) - firstUnix, r['client_id'] as String, r['name'] as String, r['details'] as String, r['state'] as String, r['raw'] as String)];
-    } catch (_) {
+    final out = <PresenceRow>[];
+    if (local) {
       try {
-        final rows = db.select('SELECT ts, client_id, name, details, state FROM presence WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts', args);
-        return [for (final r in rows) PresenceRow((r['ts'] as int) - firstUnix, r['client_id'] as String, r['name'] as String, r['details'] as String, r['state'] as String, '')];
+        final rows = db.select('SELECT ts, client_id, name, details, state, raw FROM presence WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts', args);
+        out.addAll([for (final r in rows) PresenceRow((r['ts'] as int) - firstUnix, r['client_id'] as String, r['name'] as String, r['details'] as String, r['state'] as String, r['raw'] as String)]);
       } catch (_) {
-        return [];
+        try {
+          final rows = db.select('SELECT ts, client_id, name, details, state FROM presence WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts', args);
+          out.addAll([for (final r in rows) PresenceRow((r['ts'] as int) - firstUnix, r['client_id'] as String, r['name'] as String, r['details'] as String, r['state'] as String, '')]);
+        } catch (_) {}
       }
     }
+    if (remotes.isNotEmpty) {
+      try {
+        final ph = List.filled(remotes.length, '?').join(',');
+        final rows = db.select('SELECT ts, client_id, name, details, state, raw FROM remote_presence WHERE ts >= ? AND ts <= ? AND device IN ($ph) ORDER BY ts', [...args, ...remotes]);
+        out.addAll([for (final r in rows) PresenceRow((r['ts'] as int) - firstUnix, r['client_id'] as String, r['name'] as String, r['details'] as String, r['state'] as String, r['raw'] as String)]);
+      } catch (_) {}
+    }
+    out.sort((x, y) => x.sec.compareTo(y.sec));
+    return out;
   }
 
   Set<String> windowed() {
@@ -1837,6 +1847,16 @@ class MetricPrefs {
 
   static bool has(String id) => enabled.value.contains(id);
 
+  static void setAll(Iterable<String> ids, bool on) {
+    final next = Set<String>.of(enabled.value);
+    if (on) {
+      next.addAll(ids);
+    } else {
+      next.removeAll(ids);
+    }
+    _write(next);
+  }
+
   static void set(String id, bool on) {
     final next = Set<String>.of(enabled.value);
     if (on) {
@@ -1844,6 +1864,10 @@ class MetricPrefs {
     } else {
       next.remove(id);
     }
+    _write(next);
+  }
+
+  static void _write(Set<String> next) {
     enabled.value = next;
     try {
       if (next.isEmpty) {

@@ -37,6 +37,15 @@ ThemeData buildTheme() {
     canvasColor: cBg,
     dividerColor: cBorder,
     dividerTheme: const DividerThemeData(color: cBorder, thickness: 1),
+    hoverColor: const Color(0x2280E0F5),
+    scrollbarTheme: ScrollbarThemeData(
+      thickness: WidgetStateProperty.all(12),
+      crossAxisMargin: 0,
+      mainAxisMargin: 0,
+      radius: const Radius.circular(6),
+      interactive: true,
+      thumbColor: WidgetStateProperty.resolveWith((s) => s.contains(WidgetState.dragged) || s.contains(WidgetState.hovered) ? const Color(0xAA80E0F5) : const Color(0x6680E0F5)),
+    ),
     fontFamily: 'Segoe UI',
     textTheme: Typography.material2021().white.apply(bodyColor: cPrimary, displayColor: cPrimary),
     filledButtonTheme: FilledButtonThemeData(
@@ -292,13 +301,12 @@ class SelectBox<T> extends StatelessWidget {
     }
     return DefaultSelectionStyle(
       mouseCursor: SystemMouseCursors.click,
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        child: Container(
+      child: HoverFill(
+        builder: (hovered) => Container(
           height: 40,
           padding: const EdgeInsets.symmetric(horizontal: 12),
           decoration: BoxDecoration(
-            color: cPanel,
+            color: hovered ? cSoft : cPanel,
             borderRadius: BorderRadius.circular(rMd),
             border: Border.fromBorderSide(line),
           ),
@@ -319,6 +327,30 @@ class SelectBox<T> extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+class HoverFill extends StatefulWidget {
+  const HoverFill({super.key, required this.builder, this.cursor = SystemMouseCursors.click});
+
+  final Widget Function(bool hovered) builder;
+  final MouseCursor cursor;
+
+  @override
+  State<HoverFill> createState() => HoverFillState();
+}
+
+class HoverFillState extends State<HoverFill> {
+  bool hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      cursor: widget.cursor,
+      onEnter: (_) => setState(() => hovered = true),
+      onExit: (_) => setState(() => hovered = false),
+      child: widget.builder(hovered),
     );
   }
 }

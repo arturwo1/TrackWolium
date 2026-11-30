@@ -39,6 +39,29 @@ object P2pStore {
     return Sync.deviceName(ctx)
   }
 
+  private fun adoptIntervalForContext(ctx: Context, peerId: String, si: JSONObject?) {
+    if (si == null) return
+    try {
+      val min = si.optLong("min", 0L)
+      val ts = si.optLong("ts", 0L)
+      if (min < 15L || min > 1440L || ts <= 0L) return
+      val f = File(Sync.dir(ctx), "peers.json")
+      if (!f.exists()) return
+      val arr = JSONArray(f.readText())
+      var changed = false
+      for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        if (obj.optString("id", "") == peerId && ts > obj.optLong("intervalTs", 0L)) {
+          obj.put("intervalMin", min)
+          obj.put("intervalTs", ts)
+          changed = true
+        }
+      }
+      if (changed) f.writeText(arr.toString())
+    } catch (_: Exception) {
+    }
+  }
+
   private fun touchPeerSyncForContext(ctx: Context, peerId: String, name: String, plat: String, host: String, port: Int, nowSec: Long) {
     try {
       val f = File(Sync.dir(ctx), "peers.json")
@@ -119,6 +142,7 @@ object P2pStore {
     val name = if (rawName.isNotEmpty()) rawName else if (oldName.isNotEmpty()) oldName else Sync.text(ctx, "deviceDefault")
     val plat = devInfo?.optString("platform", "")?.trim()?.ifEmpty { peer.optString("platform", "unknown") } ?: "unknown"
     val ver = devInfo?.optString("version", "")?.trim() ?: ""
+    adoptIntervalForContext(ctx, peerId, body.optJSONObject("sync_interval"))
     val host = if (remoteHost.isNotEmpty()) remoteHost else peer.optString("host", "")
     val port = peer.optInt("port", PORT)
     val nowSec = System.currentTimeMillis() / 1000L

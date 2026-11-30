@@ -1007,6 +1007,11 @@ class _ActivityChartState extends State<ActivityChart> {
     );
   }
 
+  double? shownDetailHeight() {
+    final rb = detailKey.currentContext?.findRenderObject();
+    return rb is RenderBox && rb.hasSize ? rb.size.height : null;
+  }
+
   Widget buildOverlay(BuildContext overlayContext) {
     return ListenableBuilder(
       listenable: Listenable.merge([tip, lineHover, seriesFocus]),
@@ -1028,8 +1033,22 @@ class _ActivityChartState extends State<ActivityChart> {
         final visibleRows = math.min(fs == null ? rows.length : fApps.length, 6);
         final marks = presenceIn(t.bucket);
         final maxH = math.max(120.0, screen.height - 16);
-        final extraLines = widget.tipAllLines ? math.min(widget.series.length, 6) * 18.0 : 0.0;
-        final height = math.min(maxH, 70.0 + math.max(1, visibleRows) * 40.0 + extraLines + (fs == null ? marks.length * 190.0 : 0.0));
+        final extraLines = widget.tipAllLines ? math.min(widget.series.length, 6) * 80.0 : 0.0;
+        final estimate = math.min(maxH, 70.0 + math.max(1, visibleRows) * 40.0 + extraLines + (fs == null ? marks.length * 190.0 : 0.0));
+        double? measured(GlobalKey k) {
+          final rb = k.currentContext?.findRenderObject();
+          return rb is RenderBox && rb.hasSize ? rb.size.height : null;
+        }
+
+        final m0 = measured(tipKey);
+        final m1 = shownDetailHeight();
+        final height = math.min(maxH, math.max(m0 ?? estimate, m1 ?? 0.0));
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          final a = measured(tipKey);
+          final d = shownDetailHeight();
+          final h = math.min(maxH, math.max(a ?? estimate, d ?? 0.0));
+          if (entry != null && (h - height).abs() > 1) entry!.markNeedsBuild();
+        });
         double left;
         double topPos;
         if (t.follow) {
@@ -1152,20 +1171,11 @@ class _ActivityChartState extends State<ActivityChart> {
             Flexible(
               flex: 2,
               child: ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 150),
+                constraints: const BoxConstraints(maxHeight: 260),
                 child: ListView(
                   shrinkWrap: true,
                   padding: EdgeInsets.zero,
-                  children: [
-                    for (final ls in widget.series)
-                      Row(children: [
-                        Container(width: 7, height: 7, decoration: BoxDecoration(color: ls.color, shape: BoxShape.circle)),
-                        const SizedBox(width: 6),
-                        Expanded(child: Text(ls.label, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: cMuted, fontSize: 11))),
-                        const SizedBox(width: 4),
-                        Text(ls.format(ls.valueIn(fa, fb)), style: TextStyle(color: ls.color, fontSize: 11, fontWeight: FontWeight.w700)),
-                      ]),
-                  ],
+                  children: _lineBlocks(fa, fb),
                 ),
               ),
             ),
@@ -1252,6 +1262,47 @@ class _ActivityChartState extends State<ActivityChart> {
     );
   }
 
+  List<Widget> _lineBlocks(double a, double b, {String? skipId, Bucket? mainBucket}) {
+    Widget head(Color c, String label, String value) => Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: Row(children: [
+            Container(width: 7, height: 7, decoration: BoxDecoration(color: c, shape: BoxShape.circle)),
+            const SizedBox(width: 6),
+            Expanded(child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: cMuted, fontSize: 11, fontWeight: FontWeight.w700))),
+            const SizedBox(width: 4),
+            Text(value, style: TextStyle(color: c, fontSize: 11, fontWeight: FontWeight.w800)),
+          ]),
+        );
+    Widget app(String key, String value) => Padding(
+          padding: const EdgeInsets.only(left: 13, top: 2),
+          child: Row(children: [
+            widget.icon(key, 14),
+            const SizedBox(width: 6),
+            Expanded(child: Text(widget.title(key), maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11))),
+            const SizedBox(width: 4),
+            Text(value, style: const TextStyle(color: cMuted, fontSize: 11)),
+          ]),
+        );
+    final out = <Widget>[];
+    if (widget.showTime && mainBucket != null) {
+      out.add(head(cPrimary, metricLabel(widget.metric), formatMs(mainBucket.value)));
+      final es = mainBucket.apps.entries.where((e) => metricOf(e.value, widget.metric) > 0 && (widget.only == null || e.key == widget.only)).toList()
+        ..sort((x, y) => metricOf(y.value, widget.metric).compareTo(metricOf(x.value, widget.metric)));
+      for (final e in es.take(4)) {
+        out.add(app(e.key, formatMs(metricOf(e.value, widget.metric))));
+      }
+    }
+    for (final ls in widget.series) {
+      if (ls.id == skipId) continue;
+      out.add(head(ls.color, ls.label, ls.format(ls.valueIn(a, b))));
+      final es = ls.appsIn(a, b).entries.where((e) => e.value > 0).toList()..sort((x, y) => y.value.compareTo(x.value));
+      for (final e in es.take(4)) {
+        out.add(app(e.key, ls.format(e.value)));
+      }
+    }
+    return out;
+  }
+
   Widget _seriesTip(ResSeries s, _Tip t, List<MapEntry<String, double>> apps, double a, double b, double maxH) {
     final total = s.valueIn(a, b);
     final prevVal = widget.compare ? s.prevValueIn(a, b) : null;
@@ -1273,28 +1324,11 @@ class _ActivityChartState extends State<ActivityChart> {
               Flexible(
                 flex: 2,
                 child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxHeight: 150),
+                  constraints: const BoxConstraints(maxHeight: 260),
                   child: ListView(
                     shrinkWrap: true,
                     padding: EdgeInsets.zero,
-                    children: [
-                      if (widget.showTime)
-                        Row(children: [
-                          Container(width: 7, height: 7, decoration: const BoxDecoration(color: cPrimary, shape: BoxShape.circle)),
-                          const SizedBox(width: 6),
-                          Expanded(child: Text(metricLabel(widget.metric), maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: cMuted, fontSize: 11))),
-                          const SizedBox(width: 4),
-                          Text(formatMs((bucketOf(t.bucket)?.value ?? 0)), style: const TextStyle(color: cPrimary, fontSize: 11, fontWeight: FontWeight.w700)),
-                        ]),
-                      for (final ls in widget.series.where((e) => e.id != s.id))
-                        Row(children: [
-                          Container(width: 7, height: 7, decoration: BoxDecoration(color: ls.color, shape: BoxShape.circle)),
-                          const SizedBox(width: 6),
-                          Expanded(child: Text(ls.label, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: cMuted, fontSize: 11))),
-                          const SizedBox(width: 4),
-                          Text(ls.format(ls.valueIn(a, b)), style: TextStyle(color: ls.color, fontSize: 11, fontWeight: FontWeight.w700)),
-                        ]),
-                    ],
+                    children: _lineBlocks(a, b, skipId: s.id, mainBucket: bucketOf(t.bucket)),
                   ),
                 ),
               ),

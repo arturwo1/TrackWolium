@@ -21,6 +21,9 @@ import android.os.StatFs
 import android.os.SystemClock
 import android.util.Base64
 import androidx.core.app.NotificationCompat
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
 import org.json.JSONArray
@@ -28,6 +31,7 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.TimeUnit
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -38,6 +42,10 @@ class SyncWorker(context: Context, params: WorkerParameters) : Worker(context, p
     try {
       Sync.run(applicationContext)
       Sync.syncPeersQuiet(applicationContext)
+    } catch (ex: Exception) {
+    }
+    try {
+      Sync.ensurePeriod(applicationContext)
     } catch (ex: Exception) {
     }
     return Result.success()
@@ -612,6 +620,42 @@ object Sync {
     }
   }
 
+  fun desiredPeriodMin(ctx: Context): Long {
+    var best = 60L
+    try {
+      val f = File(dir(ctx), "peers.json")
+      if (f.exists()) {
+        val arr = JSONArray(f.readText())
+        var min = Long.MAX_VALUE
+        for (i in 0 until arr.length()) {
+          val p = arr.optJSONObject(i) ?: continue
+          min = minOf(min, p.optLong("intervalMin", 60L).coerceIn(15L, 1440L))
+        }
+        if (min != Long.MAX_VALUE) best = min
+      }
+    } catch (_: Exception) {
+    }
+    return best
+  }
+
+  fun ensurePeriod(ctx: Context, force: Boolean = false) {
+    val want = desiredPeriodMin(ctx)
+    val f = File(dir(ctx), "workperiod")
+    val cur = try {
+      f.readText().trim().toLongOrNull() ?: 0L
+    } catch (_: Exception) {
+      0L
+    }
+    if (!force && cur == want) return
+    val request = PeriodicWorkRequestBuilder<SyncWorker>(want, TimeUnit.MINUTES).build()
+    WorkManager.getInstance(ctx).enqueueUniquePeriodicWork("wolium-sync", ExistingPeriodicWorkPolicy.UPDATE, request)
+    try {
+      dir(ctx).mkdirs()
+      f.writeText(want.toString())
+    } catch (_: Exception) {
+    }
+  }
+
   fun syncPeersQuiet(ctx: Context) {
     val dir = dir(ctx)
     if (!File(dir, "consent").exists()) return
@@ -644,7 +688,8 @@ object Sync {
       val token = p.optString("token", "")
       val lastSync = p.optLong("lastSync", 0L)
       if (peerId.isEmpty() || host.isEmpty() || token.isEmpty()) continue
-      if (lastSync > 0L && nowSec - lastSync < 3600L) continue
+      val every = p.optLong("intervalMin", 60L).coerceIn(15L, 1440L) * 60L
+      if (lastSync > 0L && nowSec - lastSync < every - 180L) continue
       stalePeers.add(p)
     }
     if (stalePeers.isEmpty()) return
@@ -664,7 +709,9 @@ object Sync {
           setRequestProperty("Content-Type", "application/json; charset=utf-8")
           setRequestProperty("Authorization", "Bearer $token")
         }
-        conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+        val si = ",\"sync_interval\":{\"min\":${p.optLong("intervalMin", 60L)},\"ts\":${p.optLong("intervalTs", 0L)}}"
+        val body = if (payload.endsWith("}")) payload.dropLast(1) + si + "}" else payload
+        conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
         if (conn.responseCode == 200) {
           val text = conn.inputStream.bufferedReader().readText()
           P2pStore.importSnapshotForContext(ctx, peerId, p, JSONObject(text), host)

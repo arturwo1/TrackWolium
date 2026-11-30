@@ -35,8 +35,7 @@ class MainActivity : FlutterActivity() {
     action = intent?.getStringExtra("action")
     try {
       Sync.refreshChannels(applicationContext)
-      val request = PeriodicWorkRequestBuilder<SyncWorker>(1, TimeUnit.HOURS).build()
-      WorkManager.getInstance(applicationContext).enqueueUniquePeriodicWork("wolium-sync", ExistingPeriodicWorkPolicy.UPDATE, request)
+      Sync.ensurePeriod(applicationContext, true)
       val builder = Constraints.Builder()
         .setRequiredNetworkType(NetworkType.UNMETERED)
         .setRequiresCharging(true)

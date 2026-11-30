@@ -30,6 +30,8 @@ class PeerDevice {
     required this.token,
     this.lastSync = 0,
     this.version = '',
+    this.intervalMin = 60,
+    this.intervalTs = 0,
   });
 
   final String id;
@@ -40,6 +42,21 @@ class PeerDevice {
   final String token;
   final int lastSync;
   final String version;
+  final int intervalMin;
+  final int intervalTs;
+
+  PeerDevice withInterval(int minutes, int ts) => PeerDevice(
+        id: id,
+        name: name,
+        platform: platform,
+        host: host,
+        port: port,
+        token: token,
+        lastSync: lastSync,
+        version: version,
+        intervalMin: minutes,
+        intervalTs: ts,
+      );
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -50,6 +67,8 @@ class PeerDevice {
         'token': token,
         'lastSync': lastSync,
         'version': version,
+        'intervalMin': intervalMin,
+        'intervalTs': intervalTs,
       };
 
   static PeerDevice fromJson(Map<String, dynamic> m) => PeerDevice(
@@ -61,6 +80,8 @@ class PeerDevice {
         token: m['token'] as String? ?? '',
         lastSync: (m['lastSync'] as num?)?.toInt() ?? 0,
         version: m['version'] as String? ?? '',
+        intervalMin: ((m['intervalMin'] as num?)?.toInt() ?? 60).clamp(15, 1440).toInt(),
+        intervalTs: (m['intervalTs'] as num?)?.toInt() ?? 0,
       );
 }
 
@@ -114,6 +135,7 @@ class P2pSync {
       CREATE TABLE IF NOT EXISTS afk(day TEXT NOT NULL, slot INTEGER NOT NULL, app TEXT NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(day, slot, app)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS remote_afk(device TEXT NOT NULL, day TEXT NOT NULL, slot INTEGER NOT NULL, app TEXT NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(device, day, slot, app)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS sys_events(ts INTEGER NOT NULL, kind TEXT NOT NULL, duration_ms INTEGER NOT NULL DEFAULT 0, extra TEXT NOT NULL DEFAULT '', PRIMARY KEY(ts, kind)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS remote_presence(device TEXT NOT NULL, ts INTEGER NOT NULL, client_id TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', details TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT '', raw TEXT NOT NULL DEFAULT '', PRIMARY KEY(device, ts, client_id)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS remote_sys_events(device TEXT NOT NULL, ts INTEGER NOT NULL, kind TEXT NOT NULL, duration_ms INTEGER NOT NULL DEFAULT 0, extra TEXT NOT NULL DEFAULT '', PRIMARY KEY(device, ts, kind)) WITHOUT ROWID;
     ''');
     for (final sql in [
@@ -195,6 +217,8 @@ class P2pSync {
               token: p.token.isNotEmpty ? p.token : prev.token,
               lastSync: max(p.lastSync, prev.lastSync),
               version: p.version.isNotEmpty ? p.version : prev.version,
+              intervalMin: p.intervalTs >= prev.intervalTs ? p.intervalMin : prev.intervalMin,
+              intervalTs: max(p.intervalTs, prev.intervalTs),
             );
     }
     final list = merged.values.toList();
@@ -306,7 +330,7 @@ class P2pSync {
     loadPeers();
     if (enabled || peers.value.isNotEmpty) {
       await start();
-      if (peers.value.isNotEmpty) unawaited(syncIfStale());
+      if (peers.value.isNotEmpty) unawaited(syncIfStale(maxAge: const Duration(seconds: 20)));
     }
   }
 
@@ -345,7 +369,7 @@ class P2pSync {
         running.value = true;
         _server!.listen(_handleRequest, onError: (_) {});
         _autoTimer?.cancel();
-        _autoTimer = Timer.periodic(const Duration(minutes: 5), (_) {
+        _autoTimer = Timer.periodic(const Duration(minutes: 2), (_) {
           if (peers.value.isNotEmpty) syncAll();
         });
         return;
@@ -384,7 +408,7 @@ class P2pSync {
     loadPeers();
     if (enabled || peers.value.isNotEmpty) {
       await start();
-      if (peers.value.isNotEmpty) unawaited(syncIfStale());
+      if (peers.value.isNotEmpty) unawaited(syncIfStale(maxAge: const Duration(seconds: 20)));
     }
   }
 
@@ -480,6 +504,12 @@ class P2pSync {
         }
         _importSnapshot(matched.id, body, req.connectionInfo?.remoteAddress.address ?? matched.host, matched.port);
         final mine = _exportSnapshot();
+        for (final p in peers.value) {
+          if (p.id == matched.id) {
+            mine['sync_interval'] = {'min': p.intervalMin, 'ts': p.intervalTs};
+            break;
+          }
+        }
         _replyJson(req, 200, mine);
         return;
       }
@@ -542,13 +572,15 @@ class P2pSync {
     try {
       final req = await client.post(ep.host, ep.port, '/p2p/pair');
       req.headers.contentType = ContentType.json;
-      req.write(jsonEncode({
+      final pairBody = utf8.encode(jsonEncode({
         'pin': cleanPin,
         'id': deviceId,
         'name': deviceName,
         'platform': platformName,
         'port': kP2pPort,
       }));
+      req.contentLength = pairBody.length;
+      req.add(pairBody);
       final res = await req.close().timeout(const Duration(seconds: 60));
       final text = await utf8.decoder.bind(res).join().timeout(const Duration(seconds: 60));
       final data = jsonDecode(text) as Map<String, dynamic>;
@@ -595,7 +627,11 @@ class P2pSync {
       final req = await client.post(ep.host, ep.port, '/p2p/sync');
       req.headers.contentType = ContentType.json;
       req.headers.set(HttpHeaders.authorizationHeader, 'Bearer ${peer.token}');
-      req.write(jsonEncode(_exportSnapshot()));
+      final mineOut = _exportSnapshot();
+      mineOut['sync_interval'] = {'min': peer.intervalMin, 'ts': peer.intervalTs};
+      final syncBody = utf8.encode(jsonEncode(mineOut));
+      req.contentLength = syncBody.length;
+      req.add(syncBody);
       final res = await req.close().timeout(const Duration(seconds: 90));
       if (res.statusCode != 200) return false;
       final text = await utf8.decoder.bind(res).join().timeout(const Duration(seconds: 90));
@@ -619,7 +655,8 @@ class P2pSync {
       final req = await client.post(ep.host, ep.port, '/p2p/update');
       req.headers.contentType = ContentType.json;
       req.headers.set(HttpHeaders.authorizationHeader, 'Bearer ${peer.token}');
-      req.write('{}');
+      req.contentLength = 2;
+      req.add(const [0x7b, 0x7d]);
       final res = await req.close().timeout(const Duration(seconds: 45));
       if (res.statusCode != 200) return 'failed';
       final text = await utf8.decoder.bind(res).join().timeout(const Duration(seconds: 25));
@@ -630,6 +667,18 @@ class P2pSync {
     } finally {
       client.close(force: true);
     }
+  }
+
+  void setPeerInterval(String id, int minutes) {
+    final ts = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    _savePeers([
+      for (final p in peers.value)
+        if (p.id == id) p.withInterval(minutes.clamp(15, 1440).toInt(), ts) else p,
+    ]);
+    unawaited(Future.microtask(() {
+      final p = peers.value.where((e) => e.id == id);
+      if (p.isNotEmpty) unawaited(syncPeer(p.first));
+    }));
   }
 
   Future<int> syncAll() async {
@@ -686,6 +735,7 @@ class P2pSync {
         db.execute('DELETE FROM remote_sysmon WHERE device = ?', [id]);
         db.execute('DELETE FROM remote_afk WHERE device = ?', [id]);
         db.execute('DELETE FROM remote_sys_events WHERE device = ?', [id]);
+        db.execute('DELETE FROM remote_presence WHERE device = ?', [id]);
       } finally {
         db.dispose();
       }
@@ -729,6 +779,7 @@ class P2pSync {
     final sysmon = <Map<String, dynamic>>[];
     final afk = <Map<String, dynamic>>[];
     final sysEvents = <Map<String, dynamic>>[];
+    final presenceOut = <Map<String, dynamic>>[];
     if (File(dbPath()).existsSync()) {
       final db = sqlite3.open(dbPath(), mode: OpenMode.readOnly);
       db.execute('PRAGMA busy_timeout=3000;');
@@ -879,6 +930,11 @@ class P2pSync {
             sysEvents.add({'ts': r['ts'], 'kind': r['kind'], 'duration_ms': r['duration_ms'], 'extra': r['extra']});
           }
         } catch (_) {}
+        try {
+          for (final r in db.select('SELECT ts, client_id, name, details, state, raw FROM presence')) {
+            presenceOut.add({'ts': r['ts'], 'client_id': r['client_id'], 'name': r['name'], 'details': r['details'], 'state': r['state'], 'raw': r['raw']});
+          }
+        } catch (_) {}
       } finally {
         db.dispose();
       }
@@ -898,6 +954,7 @@ class P2pSync {
       'sysmon': sysmon,
       'afk': afk,
       'sys_events': sysEvents,
+      'presence': presenceOut,
     };
   }
 
@@ -1084,6 +1141,15 @@ class P2pSync {
           st.dispose();
         }
 
+        final prList = data['presence'] as List<dynamic>? ?? const [];
+        if (prList.isNotEmpty) {
+          final st = db.prepare('INSERT OR REPLACE INTO remote_presence(device, ts, client_id, name, details, state, raw) VALUES(?, ?, ?, ?, ?, ?, ?)');
+          for (final item in prList.whereType<Map<String, dynamic>>()) {
+            st.execute([peerId, item['ts'], item['client_id'] ?? '', item['name'] ?? '', item['details'] ?? '', item['state'] ?? '', item['raw'] ?? '']);
+          }
+          st.dispose();
+        }
+
         db.execute('COMMIT');
       } catch (_) {
         db.execute('ROLLBACK');
@@ -1094,6 +1160,9 @@ class P2pSync {
       db.dispose();
     }
 
+    final inIv = data['sync_interval'];
+    final inMin = inIv is Map ? (inIv['min'] as num?)?.toInt() ?? 0 : 0;
+    final inTs = inIv is Map ? (inIv['ts'] as num?)?.toInt() ?? 0 : 0;
     final updated = [
       for (final p in peers.value)
         if (p.id == peerId)
@@ -1106,6 +1175,8 @@ class P2pSync {
             token: p.token,
             lastSync: nowSec,
             version: ver.isNotEmpty ? ver : p.version,
+            intervalMin: inTs > p.intervalTs && inMin >= 15 && inMin <= 1440 ? inMin : p.intervalMin,
+            intervalTs: inTs > p.intervalTs && inMin >= 15 && inMin <= 1440 ? inTs : p.intervalTs,
           )
         else
           p,

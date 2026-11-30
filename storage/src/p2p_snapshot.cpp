@@ -447,6 +447,8 @@ struct Peer {
   std::string token;
   long long last_sync = 0;
   std::string version;
+  int interval_min = 60;
+  long long interval_ts = 0;
 };
 
 std::vector<Peer> load_peers(const std::string& data_dir) {
@@ -466,6 +468,9 @@ std::vector<Peer> load_peers(const std::string& data_dir) {
     p.token = item.str("token");
     p.last_sync = item.num("lastSync", 0);
     p.version = item.str("version");
+    p.interval_min = static_cast<int>(item.num("intervalMin", 60));
+    if (p.interval_min < 15) p.interval_min = 15;
+    p.interval_ts = item.num("intervalTs", 0);
     if (!p.id.empty() && !p.token.empty()) out.push_back(std::move(p));
   }
   return out;
@@ -490,6 +495,8 @@ void save_peers(const std::string& data_dir, const std::vector<Peer>& list) {
     out += ",\"lastSync\":" + std::to_string(p.last_sync);
     out += ",\"version\":";
     append_json_str(out, p.version);
+    out += ",\"intervalMin\":" + std::to_string(p.interval_min);
+    out += ",\"intervalTs\":" + std::to_string(p.interval_ts);
     out.push_back('}');
   }
   out.push_back(']');
@@ -542,7 +549,8 @@ void ensure_remote_schema(sqlite3* db) {
       "CREATE TABLE IF NOT EXISTS remote_res(device TEXT NOT NULL, day TEXT NOT NULL, slot INTEGER NOT NULL, app TEXT NOT NULL, cpu INTEGER NOT NULL DEFAULT 0, ram INTEGER NOT NULL DEFAULT 0, n INTEGER NOT NULL DEFAULT 0, peak INTEGER NOT NULL DEFAULT 0, ior INTEGER NOT NULL DEFAULT 0, iow INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(device, day, slot, app)) WITHOUT ROWID;"
       "CREATE TABLE IF NOT EXISTS remote_sysmon(device TEXT NOT NULL, ts INTEGER NOT NULL, kind TEXT NOT NULL, a INTEGER NOT NULL, b INTEGER NOT NULL, PRIMARY KEY(device, ts, kind)) WITHOUT ROWID;"
       "CREATE TABLE IF NOT EXISTS remote_afk(device TEXT NOT NULL, day TEXT NOT NULL, slot INTEGER NOT NULL, app TEXT NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(device, day, slot, app)) WITHOUT ROWID;"
-      "CREATE TABLE IF NOT EXISTS remote_sys_events(device TEXT NOT NULL, ts INTEGER NOT NULL, kind TEXT NOT NULL, duration_ms INTEGER NOT NULL DEFAULT 0, extra TEXT NOT NULL DEFAULT '', PRIMARY KEY(device, ts, kind)) WITHOUT ROWID;";
+      "CREATE TABLE IF NOT EXISTS remote_sys_events(device TEXT NOT NULL, ts INTEGER NOT NULL, kind TEXT NOT NULL, duration_ms INTEGER NOT NULL DEFAULT 0, extra TEXT NOT NULL DEFAULT '', PRIMARY KEY(device, ts, kind)) WITHOUT ROWID;"
+      "CREATE TABLE IF NOT EXISTS remote_presence(device TEXT NOT NULL, ts INTEGER NOT NULL, client_id TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', details TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT '', raw TEXT NOT NULL DEFAULT '', PRIMARY KEY(device, ts, client_id)) WITHOUT ROWID;";
   sqlite3_exec(db, sql, nullptr, nullptr, nullptr);
   sqlite3_exec(db, "ALTER TABLE devices ADD COLUMN version TEXT NOT NULL DEFAULT ''", nullptr, nullptr, nullptr);
   sqlite3_exec(db, "ALTER TABLE apps ADD COLUMN path TEXT NOT NULL DEFAULT ''", nullptr, nullptr, nullptr);
@@ -842,6 +850,25 @@ void import_snapshot(const P2pConfig& cfg,
         }
       }
 
+      if (const JVal* arr = root.get("presence"); arr && arr->kind == JVal::Arr && !arr->arr.empty()) {
+        if (sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO remote_presence(device, ts, client_id, name, details, state, raw) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)", -1, &st, nullptr) == SQLITE_OK) {
+          for (const auto& item : arr->arr) {
+            if (item.kind != JVal::Obj) continue;
+            std::string cid = item.str("client_id"), nm = item.str("name"), dt = item.str("details"), sv = item.str("state"), rw = item.str("raw");
+            sqlite3_bind_text(st, 1, matched.id.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(st, 2, item.num("ts"));
+            sqlite3_bind_text(st, 3, cid.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 4, nm.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 5, dt.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 6, sv.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 7, rw.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_step(st);
+            sqlite3_reset(st);
+          }
+          sqlite3_finalize(st);
+        }
+      }
+
       sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr);
       sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE)", nullptr, nullptr, nullptr);
     }
@@ -857,6 +884,14 @@ void import_snapshot(const P2pConfig& cfg,
       if (!remote_host.empty()) p.host = remote_host;
       p.last_sync = now_sec;
       if (!ver.empty()) p.version = ver;
+      if (const JVal* si = root.get("sync_interval"); si && si->kind == JVal::Obj) {
+        long long its = si->num("ts", 0);
+        int imin = static_cast<int>(si->num("min", 60));
+        if (its > p.interval_ts && imin >= 15 && imin <= 1440) {
+          p.interval_ts = its;
+          p.interval_min = imin;
+        }
+      }
       break;
     }
   }
@@ -876,7 +911,7 @@ std::string export_snapshot(const P2pConfig& cfg) {
 
   std::string u_arr = "[", t_arr = "[", a_arr = "[", b_arr = "[", bp_arr = "[", bt_arr = "[",
               ds_arr = "[", as_arr = "[", ss_arr = "[", r_arr = "[", sm_arr = "[",
-              afk_arr = "[", se_arr = "[";
+              afk_arr = "[", se_arr = "[", pr_arr = "[";
 
   sqlite3* db = nullptr;
   if (path_exists(cfg.db_path) &&
@@ -1182,6 +1217,27 @@ std::string export_snapshot(const P2pConfig& cfg) {
       sqlite3_finalize(st);
     }
 
+    if (sqlite3_prepare_v2(db, "SELECT ts, client_id, name, details, state, raw FROM presence", -1, &st, nullptr) == SQLITE_OK) {
+      bool first = true;
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        if (!first) pr_arr.push_back(',');
+        first = false;
+        pr_arr += "{\"ts\":" + std::to_string(sqlite3_column_int64(st, 0));
+        pr_arr += ",\"client_id\":";
+        append_json_str(pr_arr, col_text(st, 1));
+        pr_arr += ",\"name\":";
+        append_json_str(pr_arr, col_text(st, 2));
+        pr_arr += ",\"details\":";
+        append_json_str(pr_arr, col_text(st, 3));
+        pr_arr += ",\"state\":";
+        append_json_str(pr_arr, col_text(st, 4));
+        pr_arr += ",\"raw\":";
+        append_json_str(pr_arr, col_text(st, 5));
+        pr_arr.push_back('}');
+      }
+      sqlite3_finalize(st);
+    }
+
     sqlite3_close(db);
   }
 
@@ -1198,6 +1254,7 @@ std::string export_snapshot(const P2pConfig& cfg) {
   out += ",\"sysmon\":" + sm_arr + "]";
   out += ",\"afk\":" + afk_arr + "]";
   out += ",\"sys_events\":" + se_arr + "]";
+  out += ",\"presence\":" + pr_arr + "]";
   out.push_back('}');
   return out;
 }
@@ -1293,7 +1350,18 @@ P2pReply handle_p2p_request(const P2pConfig& cfg,
         }
         import_snapshot(cfg, matched, body, remote_host, now);
       }
-      return {200, export_snapshot(cfg)};
+      std::string snap = export_snapshot(cfg);
+      {
+        std::lock_guard<std::mutex> lock(p2p_peers_mtx());
+        for (const auto& p : load_peers(cfg.data_dir)) {
+          if (p.id == matched.id && !snap.empty() && snap.back() == '}') {
+            snap.pop_back();
+            snap += ",\"sync_interval\":{\"min\":" + std::to_string(p.interval_min) + ",\"ts\":" + std::to_string(p.interval_ts) + "}}";
+            break;
+          }
+        }
+      }
+      return {200, snap};
     }
 
     if (cfg.store_build) return {200, "{\"status\":\"store\"}"};

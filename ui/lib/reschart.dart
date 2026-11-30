@@ -302,6 +302,70 @@ String _pctText(double v) => '${v.round()}%';
 
 String _pct1Text(double v) => '${v.toStringAsFixed(1)}%';
 
+enum LineUnit { percent, memMb, ioMb, count, duration }
+
+LineUnit lineUnit(String id) {
+  if (id == 'cpu' || id == 'battery' || id.startsWith('battery:') || id == 'appbattery') return LineUnit.percent;
+  if (id == 'ram' || id == 'peak' || id == 'sysram' || id.startsWith('sysram:') || id.startsWith('sysdisk')) return LineUnit.memMb;
+  if (id == 'ior' || id == 'iow') return LineUnit.ioMb;
+  if (id == 'realfocus' || id == 'power_sleep' || id == 'power_hibernate' || id == 'power_lock') return LineUnit.duration;
+  return LineUnit.count;
+}
+
+double lineToValue(String id, double v) {
+  switch (lineUnit(id)) {
+    case LineUnit.memMb:
+      return v * 1024;
+    case LineUnit.ioMb:
+      return v * 1048576;
+    case LineUnit.duration:
+      return v * 1000;
+    case LineUnit.percent:
+    case LineUnit.count:
+      return v;
+  }
+}
+
+ResSeries filterSeriesByLine(ResSeries s, double? minV, double? maxV) {
+  if (minV == null && maxV == null) return s;
+  bool ok(double v) => (minV == null || v >= minV) && (maxV == null || v <= maxV);
+  final hasApps = s.apps.any((m) => m.isNotEmpty);
+  if (!hasApps) {
+    final pts = <Offset>[];
+    for (final p in s.points) {
+      if (ok(p.dy)) pts.add(p);
+    }
+    return ResSeries(s.id, s.label, s.color, s.format, pts, null, s.prevPoints);
+  }
+  final agg = <String, double>{};
+  for (final m in s.apps) {
+    for (final e in m.entries) {
+      agg[e.key] = s.isSum ? (agg[e.key] ?? 0) + e.value : math.max(agg[e.key] ?? 0, e.value);
+    }
+  }
+  final keep = {for (final e in agg.entries) if (ok(e.value)) e.key};
+  final pts = <Offset>[];
+  final apps = <Map<String, double>>[];
+  for (var i = 0; i < s.points.length; i++) {
+    final src = s.apps[i];
+    final kept = {for (final e in src.entries) if (keep.contains(e.key)) e.key: e.value};
+    var y = 0.0;
+    if (s.isPeak) {
+      for (final v in kept.values) {
+        y = math.max(y, v);
+      }
+    } else {
+      for (final v in kept.values) {
+        y += v;
+      }
+    }
+    if (s.id == 'cpu' && y > 100) y = 100;
+    pts.add(Offset(s.points[i].dx, src.isEmpty ? s.points[i].dy : y));
+    apps.add(kept);
+  }
+  return ResSeries(s.id, s.label, s.color, s.format, pts, apps, s.prevPoints);
+}
+
 List<ResSeries> buildSeries({
   required Set<String> ids,
   required List<ResPoint> pts,

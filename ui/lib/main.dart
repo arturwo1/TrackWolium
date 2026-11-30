@@ -267,14 +267,13 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
   Set<String> rowApps = {};
   bool dirty = false;
   final ScrollController tableHScroll = ScrollController();
-  late final ScrollController vScroll = _SmoothScrollController(this);
+  late final ScrollController vScroll = _SmoothScrollController(this, onWheelStart: () => tipsReset.value++);
   final GlobalKey chartKey = GlobalKey();
   final FocusNode shellFocus = FocusNode();
   Offset? autoScrollOrigin;
   Offset? autoScrollCursor;
   Timer? autoScrollTimer;
   bool autoScrollMoved = false;
-  final ValueNotifier<MouseCursor> _autoScrollCursor = ValueNotifier<MouseCursor>(SystemMouseCursors.allScroll);
   final ValueNotifier<double> _tabDragDx = ValueNotifier<double>(0.0);
   late final AnimationController _tabSlideCtl = AnimationController(vsync: this, duration: const Duration(milliseconds: 220));
   double _tabSlideFrom = 0.0;
@@ -430,7 +429,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
         ? usage.contribs(prevFrom(), w0, w1, bin, false, realFocus: true, devices: selectedDevices).where((c) => appAllowed(c.app)).toList()
         : [];
     siteContribs = usage.browserContribs(from, w0, w1, bin, devices: selectedDevices, startEpoch: sEp, endEpoch: eEp);
-    presenceRows = includesLocal ? usage.presence(from, w0, w1) : [];
+    presenceRows = usage.presence(from, w0, w1, local: includesLocal, remotes: [for (final d in selectedDevices) if (d != 'local') d]);
     final en = MetricPrefs.enabled.value;
     final wantProc = !isLocalOnly || (!Platform.isAndroid && en.any(procMetricIds.contains));
     final wantSys = !isLocalOnly || (!Platform.isAndroid && en.any(sysMetricIds.contains)) || resSel.contains('sysram') || resSel.contains('sysdisk') || resSel.contains('battery') || Platform.isAndroid;
@@ -1102,7 +1101,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
     tableHScroll.dispose();
     vScroll.dispose();
     shellFocus.dispose();
-    _autoScrollCursor.dispose();
     _tabDragDx.dispose();
     _tabSlideCtl.dispose();
     _hoverRowKey.dispose();
@@ -2306,6 +2304,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
       pos = RelativeRect.fromLTRB(off.dx, off.dy, overlay.size.width - off.dx - box.size.width, overlay.size.height - off.dy);
     }
     final maxH = MediaQuery.sizeOf(ctx).height * 0.75;
+    final popScroll = ScrollController();
     await showMenu<void>(
       context: ctx,
       position: pos,
@@ -2321,12 +2320,20 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
           child: StatefulBuilder(
             builder: (c, set) => ConstrainedBox(
               constraints: BoxConstraints(minWidth: minWidth, maxWidth: maxWidth, maxHeight: maxH),
-              child: SingleChildScrollView(child: body(set)),
+              child: Listener(
+                onPointerSignal: (e) {
+                  if (e is PointerScrollEvent && e.scrollDelta.dy < 0 && (!popScroll.hasClients || popScroll.offset <= 0.5)) {
+                    Navigator.of(c).maybePop();
+                  }
+                },
+                child: SingleChildScrollView(controller: popScroll, child: body(set)),
+              ),
             ),
           ),
         ),
       ],
     );
+    popScroll.dispose();
     seriesFocus.value = null;
   }
 
@@ -2379,30 +2386,34 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
 
   Widget popRow(String text, bool on, VoidCallback tap, {Color? dot, IconData? leading, Widget? leadingWidget, bool radio = false, VoidCallback? enter, VoidCallback? leave, bool enabled = true}) {
     final icon = radio ? (on ? Icons.radio_button_checked : Icons.radio_button_unchecked) : (on ? Icons.check_box : Icons.check_box_outline_blank);
-    return MouseRegion(
+    return HoverFill(
       cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
-      onEnter: enter == null ? null : (_) => enter(),
-      onExit: leave == null ? null : (_) => leave(),
-      child: InkWell(
-        onTap: enabled ? tap : null,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-          child: Row(children: [
-            Icon(icon, size: 20, color: !enabled ? cMuted.withValues(alpha: 0.4) : (on ? cPrimary : cMuted)),
-            const SizedBox(width: 10),
-            if (leadingWidget != null) ...[
-              leadingWidget,
-              const SizedBox(width: 8),
-            ] else if (leading != null) ...[
-              Icon(leading, size: 16, color: cMuted),
-              const SizedBox(width: 8),
-            ],
-            if (dot != null) ...[
-              Container(width: 10, height: 10, decoration: BoxDecoration(color: dot, shape: BoxShape.circle)),
-              const SizedBox(width: 8),
-            ],
-            Expanded(child: Text(text, style: TextStyle(color: enabled ? cPrimary : cMuted.withValues(alpha: 0.5), fontWeight: FontWeight.w600))),
-          ]),
+      builder: (hovered) => MouseRegion(
+        onEnter: enter == null ? null : (_) => enter(),
+        onExit: leave == null ? null : (_) => leave(),
+        child: InkWell(
+          onTap: enabled ? tap : null,
+          hoverColor: Colors.transparent,
+          child: Container(
+            color: hovered && enabled ? cSoft : Colors.transparent,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            child: Row(children: [
+              Icon(icon, size: 20, color: !enabled ? cMuted.withValues(alpha: 0.4) : (on ? cPrimary : cMuted)),
+              const SizedBox(width: 10),
+              if (leadingWidget != null) ...[
+                leadingWidget,
+                const SizedBox(width: 8),
+              ] else if (leading != null) ...[
+                Icon(leading, size: 16, color: cMuted),
+                const SizedBox(width: 8),
+              ],
+              if (dot != null) ...[
+                Container(width: 10, height: 10, decoration: BoxDecoration(color: dot, shape: BoxShape.circle)),
+                const SizedBox(width: 8),
+              ],
+              Expanded(child: Text(text, style: TextStyle(color: enabled ? cPrimary : cMuted.withValues(alpha: 0.5), fontWeight: FontWeight.w600))),
+            ]),
+          ),
         ),
       ),
     );
@@ -2656,9 +2667,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
   }
 
   Future<void> optionsPopover(BuildContext ctx, bool narrow) async {
-    final minCtl = TextEditingController(text: ViewPrefs.minSec == 0 ? '' : durationText(ViewPrefs.minSec));
-    final maxCtl = TextEditingController(text: ViewPrefs.maxSec == 0 ? '' : durationText(ViewPrefs.maxSec));
-    var maxOpen = ViewPrefs.maxSec > 0;
+    final ctls = <String, TextEditingController>{};
     await popover(ctx, (set) {
       return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
         if (showMultiState) ...[
@@ -2678,10 +2687,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
           ViewPrefs.update(cmp: !ViewPrefs.compare);
           set(() {});
         }),
-        popRow(tr('optMinMax'), ViewPrefs.minMaxMarks, () {
-          ViewPrefs.update(minMax: !ViewPrefs.minMaxMarks);
-          set(() {});
-        }),
         popRow(tr('optChartForecast'), ViewPrefs.forecastLine, () {
           ViewPrefs.update(forecast: !ViewPrefs.forecastLine);
           set(() {});
@@ -2699,36 +2704,93 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
             expandedPages.clear();
             set(() {});
           }),
-        popHeader(tr('optFilterDur')),
+        popHeader(tr('optFilterLines')),
         Padding(
-          padding: const EdgeInsets.fromLTRB(14, 2, 14, 2),
-          child: Text(tr('optMinSec'), style: const TextStyle(color: cMuted, fontSize: 11, fontWeight: FontWeight.w700)),
+          padding: const EdgeInsets.fromLTRB(14, 0, 14, 6),
+          child: Text(tr('optFilterHint'), style: const TextStyle(color: cMuted, fontSize: 11)),
         ),
-        Row(children: [
-          Expanded(child: durationField(minCtl, (n) => ViewPrefs.update(sec: n), set, right: 4)),
-          MouseRegion(
-            cursor: SystemMouseCursors.click,
-            child: Tooltip(
-              message: tr('optMaxSec'),
-              child: InkWell(
-                onTap: () => set(() => maxOpen = !maxOpen),
-                child: Padding(padding: const EdgeInsets.fromLTRB(0, 0, 10, 4), child: Icon(maxOpen ? Icons.arrow_drop_down : Icons.arrow_right, size: 28, color: maxOpen ? cPrimary : cMuted)),
-              ),
-            ),
-          ),
-        ]),
-        if (maxOpen) ...[
-          Padding(
-            padding: const EdgeInsets.fromLTRB(14, 4, 14, 2),
-            child: Text(tr('optMaxSec'), style: const TextStyle(color: cMuted, fontSize: 11, fontWeight: FontWeight.w700)),
-          ),
-          durationField(maxCtl, (n) => ViewPrefs.update(max: n), set),
-        ],
+        if (showTime) lineFilterRow('time', metricLabel(metric), cPrimary, ctls, set),
+        for (final s in _cachedSeries) lineFilterRow(s.id, s.label, s.color, ctls, set),
         const SizedBox(height: 6),
       ]);
     });
-    minCtl.dispose();
-    maxCtl.dispose();
+    for (final c in ctls.values) {
+      c.dispose();
+    }
+  }
+
+  Widget lineFilterRow(String id, String label, Color color, Map<String, TextEditingController> ctls, StateSetter set) {
+    final isTime = id == 'time';
+    final unit = isTime ? LineUnit.duration : lineUnit(id);
+    String show(double? v) {
+      if (v == null || v <= 0) return '';
+      return unit == LineUnit.duration ? durationText(v.round()) : (v == v.roundToDouble() ? '${v.round()}' : '$v');
+    }
+
+    double? parse(String text) {
+      final s = text.trim().replaceAll(',', '.');
+      if (s.isEmpty) return 0;
+      if (unit == LineUnit.duration) return parseDuration(s)?.toDouble();
+      final n = double.tryParse(s);
+      return n == null || n < 0 ? null : n;
+    }
+
+    final suffix = switch (unit) {
+      LineUnit.percent => '%',
+      LineUnit.memMb => 'MB',
+      LineUnit.ioMb => 'MB/s',
+      _ => '',
+    };
+    double? curMin() => isTime ? ViewPrefs.minSec.toDouble() : ViewPrefs.lineMin[id];
+    double? curMax() => isTime ? ViewPrefs.maxSec.toDouble() : ViewPrefs.lineMax[id];
+    final minCtl = ctls.putIfAbsent('$id|min', () => TextEditingController(text: show(curMin())));
+    final maxCtl = ctls.putIfAbsent('$id|max', () => TextEditingController(text: show(curMax())));
+
+    Widget field(TextEditingController ctl, String hint, void Function(double) apply) {
+      final bad = ctl.text.trim().isNotEmpty && parse(ctl.text) == null;
+      return SizedBox(
+        width: 84,
+        child: TextField(
+          controller: ctl,
+          style: const TextStyle(fontSize: 13),
+          decoration: InputDecoration(isDense: true, hintText: hint, suffixText: suffix.isEmpty ? null : suffix, errorText: bad ? '!' : null, errorStyle: const TextStyle(height: 0, fontSize: 0)),
+          onChanged: (v) {
+            final n = parse(v);
+            if (n != null) apply(n);
+            set(() {});
+          },
+        ),
+      );
+    }
+
+    void applyMin(double n) {
+      if (isTime) {
+        ViewPrefs.update(sec: n.round());
+      } else {
+        ViewPrefs.setLine(id, min: n > 0 ? n : null, clearMin: n <= 0);
+      }
+    }
+
+    void applyMax(double n) {
+      if (isTime) {
+        ViewPrefs.update(max: n.round());
+      } else {
+        ViewPrefs.setLine(id, max: n > 0 ? n : null, clearMax: n <= 0);
+      }
+    }
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 2, 14, 6),
+      child: Row(children: [
+        Container(width: 10, height: 10, decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
+        const SizedBox(width: 8),
+        Expanded(child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13))),
+        const SizedBox(width: 8),
+        field(minCtl, tr('optMin'), applyMin),
+        const SizedBox(width: 6),
+        field(maxCtl, tr('optMax'), applyMax),
+      ]),
+    );
   }
 
   ResSeries _buildRealFocusSeries(int step, int w0, int w1) {
@@ -2779,7 +2841,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
       'local': deviceName(),
       for (final d in peerDevices) d.id: d.name,
     };
-    final sKey = '${noLines ? 0 : 1}|${hasRealFocus ? 1 : 0}|${ViewPrefs.compare ? 1 : 0}|${activeStat.join(',')}|${activeRes.join(',')}|${resPts.length}|${sysPts.length}|${statPts.length}|${realContribs.length}|${prevRealContribs.length}|${prevResPts.length}|${prevSysPts.length}|${prevStatPts.length}|${only ?? ''}|${catFilter ?? ''}|$viewBucket|$loadW0|$loadW1|${ViewPrefs.minSec}|${ViewPrefs.maxSec}|$_lastDbSig|$deviceFilterKey';
+    final sKey = '${noLines ? 0 : 1}|${hasRealFocus ? 1 : 0}|${ViewPrefs.compare ? 1 : 0}|${activeStat.join(',')}|${activeRes.join(',')}|${resPts.length}|${sysPts.length}|${statPts.length}|${realContribs.length}|${prevRealContribs.length}|${prevResPts.length}|${prevSysPts.length}|${prevStatPts.length}|${only ?? ''}|${catFilter ?? ''}|$viewBucket|$loadW0|$loadW1|${ViewPrefs.minSec}|${ViewPrefs.maxSec}|${ViewPrefs.lineSig}|$_lastDbSig|$deviceFilterKey';
     if (sKey != _cachedSeriesKey) {
       _cachedSeriesKey = sKey;
       if (noLines) {
@@ -2811,8 +2873,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
               w1: w1Eff,
               bin: binEff,
               bucketSec: viewBucket,
-              minSec: ViewPrefs.minSec,
-              maxSec: ViewPrefs.maxSec,
               only: only,
               skip: (a) => !appAllowed(a),
             )) {
@@ -2846,8 +2906,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
               w1: w1Eff,
               bin: binEff,
               bucketSec: viewBucket,
-              minSec: ViewPrefs.minSec,
-              maxSec: ViewPrefs.maxSec,
               only: only,
               skip: (a) => !appAllowed(a),
             ))
@@ -2855,7 +2913,14 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
         ];
       }
     }
-    final seriesList = _cachedSeries;
+    final seriesList = [
+      for (final s in _cachedSeries)
+        filterSeriesByLine(
+          s,
+          ViewPrefs.lineMin[s.id] == null ? null : lineToValue(s.id, ViewPrefs.lineMin[s.id]!),
+          ViewPrefs.lineMax[s.id] == null ? null : lineToValue(s.id, ViewPrefs.lineMax[s.id]!),
+        ),
+    ];
     return Panel(
       padding: EdgeInsets.all(narrow ? 12 : 16),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -2960,7 +3025,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
             previous: previous,
             avgLine: ViewPrefs.avgLine,
             compare: ViewPrefs.compare,
-            minMaxMarks: ViewPrefs.minMaxMarks,
             forecastLine: ViewPrefs.forecastLine,
             tipAllLines: ViewPrefs.tipAllLines,
             initFrom: customChartInitFrom,
@@ -2982,7 +3046,8 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
               : (menuApp == rApp
                   ? cSoft.withValues(alpha: 0.7)
                   : (hKey == rKey ? cSoft.withValues(alpha: 0.35) : null));
-          return bg == null ? inner! : ColoredBox(color: bg, child: inner);
+          final box = ConstrainedBox(constraints: const BoxConstraints(minHeight: 38), child: Align(alignment: Alignment.centerLeft, widthFactor: null, child: inner!));
+          return bg == null ? box : ColoredBox(color: bg, child: box);
         },
       );
       return MouseRegion(
@@ -3574,17 +3639,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
     const head = TextStyle(color: cMuted, fontWeight: FontWeight.w800, fontSize: 12);
     const valStyle = TextStyle(fontWeight: FontWeight.w700, fontSize: 13);
 
-    if (Platform.isAndroid && narrow) {
-      final totalAllMs = globalStats.fold<int>(0, (sum, d) => sum + d.totalMs);
-      return Panel(
-        padding: const EdgeInsets.all(12),
-        child: Row(children: [
-          Expanded(child: Text(tr('total'), style: const TextStyle(color: cMuted, fontSize: 13, fontWeight: FontWeight.w700))),
-          Text(formatMs(totalAllMs), style: valStyle),
-        ]),
-      );
-    }
-
     Widget kvRow(String label, String value) => Padding(
           padding: const EdgeInsets.symmetric(vertical: 4),
           child: Row(children: [
@@ -3675,7 +3729,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
       return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         if (showHeader) ...[
           Row(children: [
-            d.id == 'totals' ? const Icon(Icons.devices_other, size: 16, color: cMuted) : DeviceIconPrefs.iconWidget(d.id, d.platform, 16, cMuted),
+            d.id == 'totals' ? const Icon(Icons.devices, size: 16, color: cMuted) : DeviceIconPrefs.iconWidget(d.id, d.platform, 16, cMuted),
             const SizedBox(width: 8),
             Expanded(child: Text(d.name, style: const TextStyle(fontWeight: FontWeight.w800, color: cPrimary))),
           ]),
@@ -3732,15 +3786,19 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
             kvRow(tr('globalBatteryDrain'), '${(d.batteryDrainTenths / 10).toStringAsFixed(1)}%'),
           const Divider(height: 16),
         ],
-        Text(tr('globalActivity'), style: head),
-        const SizedBox(height: 2),
-        if (d.focusedMs > 0 || isDesk) kvRow(tr('focused'), formatMs(d.focusedMs)),
-        if (d.visibleMs > 0 || isDesk) kvRow(tr('visibleAll'), formatMs(d.visibleMs)),
-        kvRow(!isDesk && d.focusedMs == 0 && d.visibleMs == 0 ? tr('screenTime') : tr('total'), formatMs(d.totalMs)),
-        if (d.afkMs > 0) kvRow(tr('globalAfk'), formatMs(d.afkMs)),
-        if (d.opens > 0) kvRow(tr('opens'), '${d.opens}'),
-        if (d.notifs > 0) kvRow(tr('notifs'), '${d.notifs}'),
-        if (d.unlocks > 0) kvRow(tr('unlocksLabel'), '${d.unlocks}'),
+        if (!Platform.isAndroid || d.afkMs > 0 || d.opens > 0 || d.notifs > 0 || d.unlocks > 0) ...[
+          Text(tr('globalActivity'), style: head),
+          const SizedBox(height: 2),
+          if (!Platform.isAndroid) ...[
+            if (d.focusedMs > 0 || isDesk) kvRow(tr('focused'), formatMs(d.focusedMs)),
+            if (d.visibleMs > 0 || isDesk) kvRow(tr('visibleAll'), formatMs(d.visibleMs)),
+            kvRow(!isDesk && d.focusedMs == 0 && d.visibleMs == 0 ? tr('screenTime') : tr('total'), formatMs(d.totalMs)),
+          ],
+          if (d.afkMs > 0) kvRow(tr('globalAfk'), formatMs(d.afkMs)),
+          if (d.opens > 0) kvRow(tr('opens'), '${d.opens}'),
+          if (d.notifs > 0) kvRow(tr('notifs'), '${d.notifs}'),
+          if (d.unlocks > 0) kvRow(tr('unlocksLabel'), '${d.unlocks}'),
+        ],
         if (pKinds.isNotEmpty) ...[
           const Divider(height: 16),
           powerTable(d.power, pKinds),
@@ -3978,41 +4036,10 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
     return (box.localToGlobal(Offset.zero) & box.size).contains(globalPos);
   }
 
-  void _updateAutoScrollCursor(Offset cursor) {
-    final origin = autoScrollOrigin;
-    if (origin == null) return;
-    final canH = tableHScroll.hasClients && tableHScroll.position.maxScrollExtent > 0;
-    final canV = !vScroll.hasClients || vScroll.position.maxScrollExtent > 0;
-    final d = cursor - origin;
-    const dz = 14.0;
-    final dx = canH && d.dx.abs() > dz ? d.dx : 0.0;
-    final dy = canV && d.dy.abs() > dz ? d.dy : 0.0;
-    final MouseCursor next;
-    if (dx == 0 && dy == 0) {
-      next = SystemMouseCursors.allScroll;
-    } else if (dx > 0 && dy > 0) {
-      next = SystemMouseCursors.resizeDownRight;
-    } else if (dx < 0 && dy > 0) {
-      next = SystemMouseCursors.resizeDownLeft;
-    } else if (dx > 0 && dy < 0) {
-      next = SystemMouseCursors.resizeUpRight;
-    } else if (dx < 0 && dy < 0) {
-      next = SystemMouseCursors.resizeUpLeft;
-    } else if (dy > 0) {
-      next = SystemMouseCursors.resizeDown;
-    } else if (dy < 0) {
-      next = SystemMouseCursors.resizeUp;
-    } else {
-      next = dx > 0 ? SystemMouseCursors.resizeRight : SystemMouseCursors.resizeLeft;
-    }
-    if (_autoScrollCursor.value != next) _autoScrollCursor.value = next;
-  }
-
   void _stopAutoScroll() {
     autoScrollTimer?.cancel();
     autoScrollTimer = null;
     if (autoScrollOrigin != null || autoScrollCursor != null) {
-      _autoScrollCursor.value = SystemMouseCursors.allScroll;
       setState(() {
         autoScrollOrigin = null;
         autoScrollCursor = null;
@@ -4023,7 +4050,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
 
   void _startAutoScroll(Offset origin) {
     autoScrollTimer?.cancel();
-    _autoScrollCursor.value = SystemMouseCursors.allScroll;
     setState(() {
       autoScrollOrigin = origin;
       autoScrollCursor = origin;
@@ -4091,73 +4117,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
       ],
     );
 
-    final scrollable = Platform.isAndroid
-        ? list
-        : KeyboardListener(
-            focusNode: shellFocus,
-            onKeyEvent: (ev) {
-              if (ev is KeyDownEvent && ev.logicalKey == LogicalKeyboardKey.escape && autoScrollOrigin != null) {
-                _stopAutoScroll();
-              }
-            },
-            child: Listener(
-              onPointerDown: (e) {
-                if (autoScrollOrigin != null) {
-                  _stopAutoScroll();
-                  return;
-                }
-                if (e.kind == PointerDeviceKind.mouse && e.buttons == kMiddleMouseButton && !_inBox(chartKey, e.position)) {
-                  _startAutoScroll(e.localPosition);
-                }
-              },
-              onPointerMove: (e) {
-                if (autoScrollOrigin == null) return;
-                autoScrollCursor = e.localPosition;
-                _updateAutoScrollCursor(e.localPosition);
-                if ((e.localPosition - autoScrollOrigin!).distance > 14) autoScrollMoved = true;
-              },
-              onPointerUp: (_) {
-                if (autoScrollOrigin != null && autoScrollMoved) _stopAutoScroll();
-              },
-              onPointerCancel: (_) {
-                if (autoScrollOrigin != null) _stopAutoScroll();
-              },
-              child: Stack(
-                children: [
-                  ValueListenableBuilder<MouseCursor>(
-                    valueListenable: _autoScrollCursor,
-                    child: list,
-                    builder: (_, cursor, child) => MouseRegion(
-                      cursor: autoScrollOrigin != null ? cursor : MouseCursor.defer,
-                      onHover: autoScrollOrigin == null
-                          ? null
-                          : (e) {
-                              autoScrollCursor = e.localPosition;
-                              _updateAutoScrollCursor(e.localPosition);
-                            },
-                      child: child,
-                    ),
-                  ),
-                  if (autoScrollOrigin != null)
-                    Positioned(
-                      left: autoScrollOrigin!.dx - 14,
-                      top: autoScrollOrigin!.dy - 14,
-                      child: IgnorePointer(
-                        child: CustomPaint(
-                          size: const Size(28, 28),
-                          painter: _AutoScrollOriginPainter(
-                            canH: tableHScroll.hasClients && tableHScroll.position.maxScrollExtent > 0,
-                            canV: !vScroll.hasClients || vScroll.position.maxScrollExtent > 0,
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          );
-
-    return Column(children: [
+    final shell = Column(children: [
       topbar(narrow),
       Expanded(
         child: Row(children: [
@@ -4177,7 +4137,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
                     tipsReset.value++;
                     return false;
                   },
-                  child: scrollable,
+                  child: list,
                 ),
               ),
             ]),
@@ -4186,6 +4146,60 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
       ),
       if (narrow) bottomNav(),
     ]);
+    if (Platform.isAndroid) return shell;
+    return KeyboardListener(
+      focusNode: shellFocus,
+      onKeyEvent: (ev) {
+        if (ev is KeyDownEvent && ev.logicalKey == LogicalKeyboardKey.escape && autoScrollOrigin != null) {
+          _stopAutoScroll();
+        }
+      },
+      child: Listener(
+        onPointerDown: (e) {
+          if (autoScrollOrigin != null) {
+            _stopAutoScroll();
+            return;
+          }
+          if (e.kind == PointerDeviceKind.mouse && e.buttons == kMiddleMouseButton && !_inBox(chartKey, e.position)) {
+            _startAutoScroll(e.localPosition);
+          }
+        },
+        onPointerMove: (e) {
+          if (autoScrollOrigin == null) return;
+          autoScrollCursor = e.localPosition;
+          if ((e.localPosition - autoScrollOrigin!).distance > 14) autoScrollMoved = true;
+        },
+        onPointerUp: (_) {
+          if (autoScrollOrigin != null && autoScrollMoved) _stopAutoScroll();
+        },
+        onPointerCancel: (_) {
+          if (autoScrollOrigin != null) _stopAutoScroll();
+        },
+        child: Stack(
+          children: [
+            MouseRegion(
+              cursor: autoScrollOrigin != null ? SystemMouseCursors.allScroll : MouseCursor.defer,
+              onHover: autoScrollOrigin == null ? null : (e) => autoScrollCursor = e.localPosition,
+              child: shell,
+            ),
+            if (autoScrollOrigin != null)
+              Positioned(
+                left: autoScrollOrigin!.dx - 15,
+                top: autoScrollOrigin!.dy - 15,
+                child: IgnorePointer(
+                  child: CustomPaint(
+                    size: const Size(30, 30),
+                    painter: _AutoScrollOriginPainter(
+                      canH: tableHScroll.hasClients && tableHScroll.position.maxScrollExtent > 0,
+                      canV: !vScroll.hasClients || vScroll.position.maxScrollExtent > 0,
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
   }
 }
 
@@ -4376,6 +4390,43 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                 ),
             ]),
             const SizedBox(height: 14),
+            Text(tr('devIconColor'), style: const TextStyle(color: cMuted, fontSize: 12, fontWeight: FontWeight.w700)),
+            const SizedBox(height: 6),
+            StatefulBuilder(
+              builder: (c2, set) => Wrap(spacing: 8, runSpacing: 8, children: [
+                for (final v in DeviceIconPrefs.palette)
+                  InkWell(
+                    customBorder: const CircleBorder(),
+                    onTap: () {
+                      DeviceIconPrefs.setColor(deviceId, v);
+                      set(() {});
+                    },
+                    child: Container(
+                      width: 28,
+                      height: 28,
+                      decoration: BoxDecoration(
+                        color: Color(v),
+                        shape: BoxShape.circle,
+                        border: Border.all(color: DeviceIconPrefs.colorOf(deviceId)?.toARGB32() == v ? cPrimary : cBorder, width: 2),
+                      ),
+                    ),
+                  ),
+                InkWell(
+                  customBorder: const CircleBorder(),
+                  onTap: () {
+                    DeviceIconPrefs.setColor(deviceId, null);
+                    set(() {});
+                  },
+                  child: Container(
+                    width: 28,
+                    height: 28,
+                    decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: DeviceIconPrefs.colorOf(deviceId) == null ? cPrimary : cBorder, width: 2)),
+                    child: const Icon(Icons.close, size: 14, color: cMuted),
+                  ),
+                ),
+              ]),
+            ),
+            const SizedBox(height: 14),
             Wrap(spacing: 8, runSpacing: 8, children: [
               OutlinedButton.icon(
                 icon: const Icon(Icons.image_outlined, size: 18),
@@ -4548,6 +4599,16 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                   },
                 ),
               ]),
+              Row(children: [
+                Expanded(child: Text(tr('metricsAll'), style: const TextStyle(fontWeight: FontWeight.w700))),
+                Switch(
+                  value: allMetricIds.every(en.contains),
+                  onChanged: (v) {
+                    buzz(0);
+                    MetricPrefs.setAll(allMetricIds, v);
+                  },
+                ),
+              ]),
               for (final id in allMetricIds) row(id),
               const SizedBox(height: 6),
               Align(alignment: Alignment.centerLeft, child: Text(f.measured ? tr('metricsMeasured') : tr('metricsEstimated'), style: const TextStyle(color: cMuted, fontSize: 12))),
@@ -4659,7 +4720,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
   Future<bool> _openBrowserExtensionsTab(({String id, String name, String? exe, String url}) target) async {
     try {
       if ((Platform.isWindows || Platform.isLinux) && target.exe != null && File(target.exe!).existsSync()) {
-        await Process.start(target.exe!, [target.url], mode: ProcessStartMode.detached);
+        final gecko = target.url.startsWith('about:');
+        await Process.start(target.exe!, gecko ? [target.url] : ['--new-tab', target.url], mode: ProcessStartMode.detached);
         return true;
       }
       if (Platform.isMacOS && target.name.isNotEmpty) {
@@ -4720,7 +4782,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                         label: Text(openLabel, overflow: TextOverflow.ellipsis),
                         onPressed: () async {
                           final ok = await _openBrowserExtensionsTab(target);
-                          if (!ok) await Clipboard.setData(ClipboardData(text: target.url));
+                          await Clipboard.setData(ClipboardData(text: target.url));
                           if (c.mounted) {
                             setDlg(() {
                               noticeOk = ok;
@@ -5041,7 +5103,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
           for (final d in peers)
             Padding(
               padding: const EdgeInsets.only(top: 6),
-              child: Row(children: [
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
                 IconButton(
                   visualDensity: VisualDensity.compact,
                   tooltip: tr('devIconEdit'),
@@ -5131,6 +5194,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                   icon: const Icon(Icons.delete_outline, size: 18, color: cDanger),
                   onPressed: () => P2pSync.instance.unpair(d.id),
                 ),
+              ]),
+              PeerSyncLine(peer: d),
               ]),
             ),
         ]),
@@ -5694,9 +5759,10 @@ String updateStatus() {
 }
 
 class _SmoothScrollController extends ScrollController {
-  _SmoothScrollController(this.vsync);
+  _SmoothScrollController(this.vsync, {this.onWheelStart});
 
   final TickerProvider vsync;
+  final VoidCallback? onWheelStart;
 
   @override
   ScrollPosition createScrollPosition(
@@ -5708,6 +5774,7 @@ class _SmoothScrollController extends ScrollController {
         physics: physics,
         context: context,
         vsync: vsync,
+        onWheelStart: onWheelStart,
         initialPixels: initialScrollOffset,
         keepScrollOffset: keepScrollOffset,
         debugLabel: debugLabel,
@@ -5720,6 +5787,7 @@ class _SmoothScrollPosition extends ScrollPositionWithSingleContext {
     required super.physics,
     required super.context,
     required this.vsync,
+    this.onWheelStart,
     super.initialPixels,
     super.keepScrollOffset,
     super.debugLabel,
@@ -5727,10 +5795,11 @@ class _SmoothScrollPosition extends ScrollPositionWithSingleContext {
   });
 
   final TickerProvider vsync;
+  final VoidCallback? onWheelStart;
+  static const double wheelGain = 2.0;
   Ticker? _wheelTicker;
   double? _wheelTarget;
   Duration _lastTick = Duration.zero;
-  bool _applyingWheel = false;
 
   void _stopWheel() {
     _wheelTicker?.stop();
@@ -5759,22 +5828,19 @@ class _SmoothScrollPosition extends ScrollPositionWithSingleContext {
       final k = 1.0 - math.exp(-dtMs / 48.0);
       next = pixels + diff * k;
     }
-    _applyingWheel = true;
-    try {
-      jumpTo(next);
-    } finally {
-      _applyingWheel = false;
-    }
+    setPixels(next);
   }
 
   @override
-  void pointerScroll(double delta) {
+  void pointerScroll(double rawDelta) {
+    final delta = rawDelta * wheelGain;
     if (delta == 0.0 || !hasPixels) return;
     final active = _wheelTicker != null && _wheelTicker!.isActive && _wheelTarget != null;
     final base = active ? _wheelTarget! : pixels;
     final nextTarget = (base + delta).clamp(minScrollExtent, maxScrollExtent).toDouble();
     if ((nextTarget - pixels).abs() < 0.5 && !active) return;
     _wheelTarget = nextTarget;
+    if (!active) onWheelStart?.call();
     _wheelTicker ??= vsync.createTicker(_onWheelTick);
     if (!_wheelTicker!.isActive) {
       _lastTick = Duration.zero;
@@ -5784,7 +5850,7 @@ class _SmoothScrollPosition extends ScrollPositionWithSingleContext {
 
   @override
   void jumpTo(double value) {
-    if (!_applyingWheel) _stopWheel();
+    _stopWheel();
     super.jumpTo(value);
   }
 
@@ -5824,7 +5890,7 @@ class _AutoScrollOriginPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final c = Offset(size.width / 2, size.height / 2);
     final r = size.width / 2 - 1;
-    canvas.drawCircle(c, r, Paint()..color = const Color(0xE01A1D21));
+    canvas.drawCircle(c, r, Paint()..color = const Color(0xFF1A1D21));
     canvas.drawCircle(
       c,
       r,
@@ -5861,4 +5927,85 @@ class _AutoScrollOriginPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _AutoScrollOriginPainter oldDelegate) =>
       oldDelegate.canH != canH || oldDelegate.canV != canV;
+}
+
+
+class PeerSyncLine extends StatefulWidget {
+  const PeerSyncLine({super.key, required this.peer});
+
+  final PeerDevice peer;
+
+  @override
+  State<PeerSyncLine> createState() => _PeerSyncLineState();
+}
+
+class _PeerSyncLineState extends State<PeerSyncLine> {
+  Timer? timer;
+
+  @override
+  void initState() {
+    super.initState();
+    timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    timer?.cancel();
+    super.dispose();
+  }
+
+  String clock(int sec) {
+    final d = DateTime.fromMillisecondsSinceEpoch(sec * 1000);
+    String two(int v) => v.toString().padLeft(2, '0');
+    final today = DateTime.now();
+    final day = d.year == today.year && d.month == today.month && d.day == today.day ? '' : '${two(d.day)}.${two(d.month)} ';
+    return '$day${two(d.hour)}:${two(d.minute)}:${two(d.second)}';
+  }
+
+  String countdown(int sec) {
+    String two(int v) => v.toString().padLeft(2, '0');
+    final h = sec ~/ 3600;
+    final m = (sec % 3600) ~/ 60;
+    final s = sec % 60;
+    return h > 0 ? '$h:${two(m)}:${two(s)}' : '${two(m)}:${two(s)}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = widget.peer;
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final next = p.lastSync + p.intervalMin * 60;
+    final left = next - now;
+    const options = [15, 30, 60, 180, 360, 720, 1440];
+    final cur = options.contains(p.intervalMin) ? p.intervalMin : 60;
+    final style = const TextStyle(color: cMuted, fontSize: 12, fontWeight: FontWeight.w600);
+    return Padding(
+      padding: const EdgeInsets.only(left: 12, top: 2, bottom: 4),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Wrap(spacing: 14, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
+          Text('${tr('p2pLastSync')}: ${p.lastSync > 0 ? clock(p.lastSync) : tr('p2pNever')}', style: style),
+          Text('${tr('p2pNextSync')}: ${p.lastSync <= 0 || left <= 0 ? tr('p2pNextSoon') : countdown(left)}', style: style),
+        ]),
+        const SizedBox(height: 6),
+        Wrap(spacing: 10, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: [
+          Text('${tr('p2pInterval')}:', style: style),
+          SizedBox(
+            width: 120,
+            child: SelectBox<int>(
+              value: cur,
+              isExpanded: true,
+              items: [for (final m in options) DropdownMenuItem(value: m, child: Text(durationText(m * 60)))],
+              onChanged: (v) {
+                if (v != null) P2pSync.instance.setPeerInterval(p.id, v);
+              },
+            ),
+          ),
+        ]),
+        const SizedBox(height: 4),
+        Text(tr('p2pIntervalWarn'), style: const TextStyle(color: cMuted, fontSize: 11)),
+      ]),
+    );
+  }
 }

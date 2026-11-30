@@ -15,11 +15,34 @@ class ViewPrefs {
   static int maxSec = 0;
   static bool avgLine = false;
   static bool compare = false;
-  static bool minMaxMarks = false;
+  static final Map<String, double> lineMin = {};
+  static final Map<String, double> lineMax = {};
   static bool forecastLine = false;
   static bool mergeDevices = true;
   static bool tipAllLines = Platform.isAndroid;
   static String androidControls = 'gestures';
+
+  static void _readMap(String v, Map<String, double> out) {
+    out.clear();
+    for (final part in v.split('|')) {
+      final i = part.lastIndexOf('~');
+      if (i <= 0) continue;
+      final n = double.tryParse(part.substring(i + 1));
+      if (n != null) out[part.substring(0, i)] = n;
+    }
+  }
+
+  static String _writeMap(Map<String, double> m) => [for (final e in m.entries) '${e.key}~${e.value}'].join('|');
+
+  static String get lineSig => '${_writeMap(lineMin)}/${_writeMap(lineMax)}';
+
+  static void setLine(String id, {double? min, double? max, bool clearMin = false, bool clearMax = false}) {
+    if (clearMin) lineMin.remove(id);
+    if (clearMax) lineMax.remove(id);
+    if (min != null) lineMin[id] = min;
+    if (max != null) lineMax[id] = max;
+    update();
+  }
 
   static void load() {
     try {
@@ -35,7 +58,8 @@ class ViewPrefs {
         if (k == 'maxsec') maxSec = (int.tryParse(v) ?? 0).clamp(0, maxDuration).toInt();
         if (k == 'avg') avgLine = v == '1';
         if (k == 'compare') compare = v == '1';
-        if (k == 'minmax') minMaxMarks = v == '1';
+        if (k == 'lmin') _readMap(v, lineMin);
+        if (k == 'lmax') _readMap(v, lineMax);
         if (k == 'forecast') forecastLine = v == '1';
         if (k == 'mergedev') mergeDevices = v != '0';
         if (k == 'tipall') tipAllLines = v == '1';
@@ -50,7 +74,6 @@ class ViewPrefs {
     int? max,
     bool? avg,
     bool? cmp,
-    bool? minMax,
     bool? forecast,
     bool? mergeDev,
     bool? tipAll,
@@ -61,7 +84,6 @@ class ViewPrefs {
     maxSec = max ?? maxSec;
     avgLine = avg ?? avgLine;
     compare = cmp ?? compare;
-    minMaxMarks = minMax ?? minMaxMarks;
     forecastLine = forecast ?? forecastLine;
     mergeDevices = mergeDev ?? mergeDevices;
     tipAllLines = tipAll ?? tipAllLines;
@@ -69,7 +91,7 @@ class ViewPrefs {
     try {
       Directory(dataDir()).createSync(recursive: true);
       File(_path('view')).writeAsStringSync(
-        'realfocus=${realFocus ? 1 : 0}\nminsec=$minSec\nmaxsec=$maxSec\navg=${avgLine ? 1 : 0}\ncompare=${compare ? 1 : 0}\nminmax=${minMaxMarks ? 1 : 0}\nforecast=${forecastLine ? 1 : 0}\nmergedev=${mergeDevices ? 1 : 0}\ntipall=${tipAllLines ? 1 : 0}\ncontrols=$androidControls\n',
+        'realfocus=${realFocus ? 1 : 0}\nminsec=$minSec\nmaxsec=$maxSec\navg=${avgLine ? 1 : 0}\ncompare=${compare ? 1 : 0}\nlmin=${_writeMap(lineMin)}\nlmax=${_writeMap(lineMax)}\nforecast=${forecastLine ? 1 : 0}\nmergedev=${mergeDevices ? 1 : 0}\ntipall=${tipAllLines ? 1 : 0}\ncontrols=$androidControls\n',
       );
     } catch (_) {}
     rev.value++;
@@ -119,6 +141,22 @@ class DeviceIconPrefs {
 
   static String? get(String deviceId) => _icons[deviceId];
 
+  static const palette = <int>[0xFF80E0F5, 0xFF3BA55D, 0xFFF0B232, 0xFFF23F43, 0xFFB388FF, 0xFFFF8A65, 0xFFF06292, 0xFFFFFFFF];
+
+  static Color? colorOf(String deviceId) {
+    final v = int.tryParse(_icons['$deviceId#color'] ?? '');
+    return v == null ? null : Color(v);
+  }
+
+  static void setColor(String deviceId, int? argb) {
+    if (argb == null) {
+      _icons.remove('$deviceId#color');
+    } else {
+      _icons['$deviceId#color'] = '$argb';
+    }
+    _save();
+  }
+
   static void setPreset(String deviceId, String? preset) {
     if (preset == null || preset.isEmpty) {
       _icons.remove(deviceId);
@@ -153,6 +191,8 @@ class DeviceIconPrefs {
 
   static Widget iconWidget(String deviceId, String platform, double size, Color color) {
     final v = _icons[deviceId];
+    final tint = colorOf(deviceId);
+    if (tint != null) color = tint;
     if (v == 'img') {
       final f = imageFile(deviceId);
       if (f.existsSync()) {
