@@ -1097,6 +1097,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
     DeviceIconPrefs.rev.addListener(onColumnsChanged);
     Categories.list.addListener(onViewChanged);
     P2pSync.instance.version.addListener(onViewChanged);
+    P2pSync.instance.remoteUpdate.addListener(onRemoteUpdate);
     refresh();
     timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (++ticks % 20 == 0) requestFlush();
@@ -1196,6 +1197,17 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
     if (!mounted || info == null) return;
     setState(() => update = info);
     runUpdate();
+  }
+
+  void onRemoteUpdate() {
+    final r = P2pSync.instance.remoteUpdate.value;
+    if (r == null || !mounted) return;
+    setState(() {
+      update = r.info;
+      updating = !r.done;
+      updateProgress = r.progress;
+      updateFailed = r.done && !r.ok;
+    });
   }
 
   Future<void> checkForUpdate() async {
@@ -6021,7 +6033,7 @@ class _PeerSyncLineState extends State<PeerSyncLine> {
     final left = next - now;
     const options = [15, 30, 60, 180, 360, 720, 1440];
     final cur = options.contains(p.intervalMin) ? p.intervalMin : 60;
-    final style = const TextStyle(color: cMuted, fontSize: 12, fontWeight: FontWeight.w600);
+    const style = TextStyle(color: cMuted, fontSize: 12, fontWeight: FontWeight.w600);
     return Padding(
       padding: const EdgeInsets.only(left: 12, top: 2, bottom: 4),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
