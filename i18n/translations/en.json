@@ -453,7 +453,7 @@
     "chartMin": "Min",
     "chartMax": "Max",
     "chartAvg": "Avg",
-    "optChartForecast": "Trend line (linear fit of the visible data)",
+    "optChartForecast": "Forecast (continue the graph by habits)",
     "optFilterLines": "Filter by line (min / max)",
     "optFilterHint": "Per line: hide apps whose value for that line is below min or above max. Empty = no limit.",
     "optMin": "min",

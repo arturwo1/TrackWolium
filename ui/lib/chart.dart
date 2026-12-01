@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'data.dart';
 import 'haptics.dart';
 import 'l10n.dart';
+import 'projection.dart';
 import 'reschart.dart';
 import 'theme.dart';
 
@@ -208,6 +209,7 @@ class ActivityChart extends StatefulWidget {
     this.compare = false,
     this.minMaxMarks = false,
     this.forecastLine = false,
+    this.forecast = Projection.empty,
     this.tipAllLines = false,
     this.initFrom,
     this.initTo,
@@ -234,6 +236,7 @@ class ActivityChart extends StatefulWidget {
   final bool compare;
   final bool minMaxMarks;
   final bool forecastLine;
+  final Projection forecast;
   final bool tipAllLines;
   final double? initFrom;
   final double? initTo;
@@ -436,21 +439,22 @@ class _ActivityChartState extends State<ActivityChart> {
     final count = (total / b).ceil();
     final needLo = (vx0 / b).floor() - 1;
     final needHi = (vx1 / b).ceil() + 1;
-    final sameKey = cacheKey.length == 5 &&
+    final sameKey = cacheKey.length == 6 &&
         identical(cacheKey[0], widget.contribs) &&
         cacheKey[1] == widget.only &&
         cacheKey[2] == widget.metric &&
         cacheKey[3] == b &&
-        identical(cacheKey[4], widget.previous);
+        identical(cacheKey[4], widget.previous) &&
+        identical(cacheKey[5], widget.forecast);
     if (sameKey && (needLo >= cLo || cLo == 0) && (needHi <= cHi || cHi >= count)) return;
     final margin = ((needHi - needLo) * 1.0).ceil();
     cLo = math.max(0, needLo - margin);
     cHi = math.min(count, needHi + margin);
-    cacheKey = [widget.contribs, widget.only, widget.metric, b, widget.previous];
+    cacheKey = [widget.contribs, widget.only, widget.metric, b, widget.previous, widget.forecast];
     final list = List<Bucket?>.filled(math.max(0, cHi - cLo), null);
     final winStart = cLo * b;
     final winEnd = cHi * b;
-    for (final c in widget.contribs) {
+    for (final c in [...widget.contribs, ...widget.forecast.contribs]) {
       if (c.state < 0 || c.state > 2) continue;
       final cs = c.start;
       final ce = c.end > c.start ? c.end : c.start + 1;
@@ -828,6 +832,7 @@ class _ActivityChartState extends State<ActivityChart> {
                                 compare: widget.compare,
                                 minMaxMarks: widget.minMaxMarks,
                                 forecastLine: widget.forecastLine,
+                                forecastSpans: widget.forecast.spans,
                               ),
                             );
                           },
@@ -1468,7 +1473,6 @@ class _SeriesGeom {
     required this.avgY,
     required this.minPt,
     required this.maxPt,
-    required this.forecastSeg,
     required this.top,
   });
 
@@ -1480,7 +1484,6 @@ class _SeriesGeom {
   final double avgY;
   final ({Offset p, double v})? minPt;
   final ({Offset p, double v})? maxPt;
-  final ({Offset a, Offset b})? forecastSeg;
   final double top;
 }
 
@@ -1509,7 +1512,6 @@ class _ChartPaintCache {
   List<Offset> mainPrevPts = const [];
   ({Offset p, int v})? mainMin;
   ({Offset p, int v})? mainMax;
-  ({Offset a, Offset b})? mainForecast;
   final Map<String, _SeriesGeom> seriesGeoms = {};
 }
 
@@ -1534,6 +1536,7 @@ class _ChartPainter extends CustomPainter {
     this.compare = false,
     this.minMaxMarks = false,
     this.forecastLine = false,
+    this.forecastSpans = const [],
   });
 
   final _ChartPaintCache paintCache;
@@ -1555,6 +1558,7 @@ class _ChartPainter extends CustomPainter {
   final bool compare;
   final bool minMaxMarks;
   final bool forecastLine;
+  final List<({double a, double b})> forecastSpans;
 
   static List<Offset> _decimateScreenPoints(List<Offset> src, double plotW) {
     final maxPts = math.max(120, (plotW * 1.5).ceil());
@@ -1589,31 +1593,6 @@ class _ChartPainter extends CustomPainter {
     }
     flush();
     return out;
-  }
-
-  static ({Offset a, Offset b})? _olsSegment(List<Offset> pts, double xEnd, double minY, double maxY) {
-    if (pts.length < 3) return null;
-    final n = pts.length.toDouble();
-    var sx = 0.0;
-    var sy = 0.0;
-    var sxx = 0.0;
-    var sxy = 0.0;
-    for (final p in pts) {
-      sx += p.dx;
-      sy += p.dy;
-      sxx += p.dx * p.dx;
-      sxy += p.dx * p.dy;
-    }
-    final den = n * sxx - sx * sx;
-    if (den.abs() < 1e-6) return null;
-    final slope = (n * sxy - sx * sy) / den;
-    final intercept = (sy - slope * sx) / n;
-    final x0 = pts.first.dx;
-    final x1 = math.max(xEnd, pts.last.dx);
-    if (x1 - x0 < 4) return null;
-    final y0 = (slope * x0 + intercept).clamp(minY, maxY).toDouble();
-    final y1 = (slope * x1 + intercept).clamp(minY, maxY).toDouble();
-    return (a: Offset(x0, y0), b: Offset(x1, y1));
   }
 
   void _drawDashedPolyline(Canvas canvas, List<Offset> pts, Paint paint) {
@@ -1712,21 +1691,18 @@ class _ChartPainter extends CustomPainter {
       ..mainPrevPts = const []
       ..mainMin = null
       ..mainMax = null
-      ..mainForecast = null
       ..seriesGeoms.clear();
 
     double xOf(double sec) => _left + (sec - vx0) / span * plotW;
     double yOf(double v) => _top + plotH * (1 - (v - yBottom) / ySpan);
     double center(int i) => (i + 0.5) * bucket;
     int valueOfInt(int i) => (i < cLo || i >= cLo + buckets.length) ? 0 : (buckets[i - cLo]?.value ?? 0);
-    final nowRelSec = (DateTime.now().millisecondsSinceEpoch / 1000.0) - (first.millisecondsSinceEpoch / 1000.0);
 
     if (buckets.isNotEmpty && showTime) {
       final maxI = (total / bucket).ceil() - 1;
       final lo = ((vx0 / bucket).floor() - 1).clamp(0, maxI).toInt();
       final hi = ((vx1 / bucket).ceil() + 1).clamp(0, maxI).toInt();
       final pts = <Offset>[];
-      final forecastPts = <Offset>[];
       Offset? minP;
       var minV = 0;
       Offset? maxP;
@@ -1737,7 +1713,6 @@ class _ChartPainter extends CustomPainter {
         pts.add(pt);
         final c = center(i);
         if (c >= vx0 && c <= vx1) {
-          if (c <= nowRelSec) forecastPts.add(pt);
           if (v > 0) {
             if (minP == null || v < minV) {
               minV = v;
@@ -1752,9 +1727,6 @@ class _ChartPainter extends CustomPainter {
       }
       if (minP != null) paintCache.mainMin = (p: minP, v: minV);
       if (maxP != null) paintCache.mainMax = (p: maxP, v: maxV);
-      if (forecastLine && forecastPts.length >= 3) {
-        paintCache.mainForecast = _olsSegment(forecastPts, _left + plotW, _top, _top + plotH);
-      }
       final baseY = yOf(0);
       if (pts.length >= 2) {
         final path = Path()..moveTo(pts.first.dx, pts.first.dy);
@@ -1802,7 +1774,6 @@ class _ChartPainter extends CustomPainter {
       final top = seriesScaleTop(s, vx0, vx1, includePrev: compare);
       double sYOf(double v) => _top + plotH * (1 - (v / top).clamp(0.0, 1.0));
       final rawPts = <Offset>[];
-      final forecastPts = <Offset>[];
       Offset? minP;
       var minV = double.infinity;
       Offset? maxP;
@@ -1813,7 +1784,6 @@ class _ChartPainter extends CustomPainter {
         final sp = Offset(xOf(p.dx), sYOf(p.dy));
         rawPts.add(sp);
         if (p.dx >= vx0 && p.dx <= vx1) {
-          if (p.dx <= nowRelSec) forecastPts.add(sp);
           if (p.dy < minV) {
             minV = p.dy;
             minP = sp;
@@ -1843,7 +1813,6 @@ class _ChartPainter extends CustomPainter {
         decPrev = _decimateScreenPoints(rawPrev, plotW);
       }
       final st = avgLine ? s.statsIn(vx0, vx1) : (min: 0.0, max: 0.0, avg: 0.0);
-      final forecastSeg = forecastLine && forecastPts.length >= 3 ? _olsSegment(forecastPts, _left + plotW, _top, _top + plotH) : null;
       paintCache.seriesGeoms[s.id] = _SeriesGeom(
         s: s,
         pts: decPts,
@@ -1853,7 +1822,6 @@ class _ChartPainter extends CustomPainter {
         avgY: st.avg > 0 ? sYOf(st.avg).clamp(_top, _top + plotH).toDouble() : 0,
         minPt: minP == null ? null : (p: minP, v: minV),
         maxPt: maxP == null ? null : (p: maxP, v: maxV),
-        forecastSeg: forecastSeg,
         top: top,
       );
     }
@@ -1918,20 +1886,45 @@ class _ChartPainter extends CustomPainter {
 
     if (buckets.isNotEmpty && showTime) {
       if (paintCache.mainPath != null && paintCache.mainFill != null) {
-        canvas.drawPath(
-          paintCache.mainFill!,
-          Paint()
-            ..shader = LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [cPrimary.withValues(alpha: 0.28 * fade), cPrimary.withValues(alpha: 0)])
-                .createShader(Rect.fromLTWH(_left, _top, plotW, plotH)),
-        );
-        canvas.drawPath(
-          paintCache.mainPath!,
-          Paint()
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 2.2
-            ..strokeJoin = StrokeJoin.round
-            ..color = cPrimary.withValues(alpha: fade),
-        );
+        final plot = Rect.fromLTWH(_left, 0, plotW, _top + plotH + 1);
+        final fc = Path();
+        if (forecastLine) {
+          for (final sp in forecastSpans) {
+            final xa = xOf(sp.a);
+            final xb = xOf(sp.b);
+            if (xb < _left || xa > _left + plotW) continue;
+            fc.addRect(Rect.fromLTRB(xa, 0, xb, _top + plotH + 1));
+          }
+        }
+        void paintMain(Color line, double fillAlpha) {
+          canvas.drawPath(
+            paintCache.mainFill!,
+            Paint()
+              ..shader = LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [line.withValues(alpha: fillAlpha * fade), line.withValues(alpha: 0)])
+                  .createShader(Rect.fromLTWH(_left, _top, plotW, plotH)),
+          );
+          canvas.drawPath(
+            paintCache.mainPath!,
+            Paint()
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 2.2
+              ..strokeJoin = StrokeJoin.round
+              ..color = line.withValues(alpha: fade),
+          );
+        }
+
+        if (fc.getBounds().isEmpty) {
+          paintMain(cPrimary, 0.28);
+        } else {
+          canvas.save();
+          canvas.clipPath(Path.combine(PathOperation.difference, Path()..addRect(plot), fc));
+          paintMain(cPrimary, 0.28);
+          canvas.restore();
+          canvas.save();
+          canvas.clipPath(fc);
+          paintMain(Color.lerp(cPrimary, const Color(0xFF000000), 0.45)!, 0.22);
+          canvas.restore();
+        }
       }
       if (compare && paintCache.mainPrevPts.length >= 2 && !dim) {
         _drawDashedPolyline(
@@ -1941,17 +1934,6 @@ class _ChartPainter extends CustomPainter {
             ..style = PaintingStyle.stroke
             ..strokeWidth = 1.6
             ..color = cMuted.withValues(alpha: 0.85),
-        );
-      }
-      if (forecastLine && paintCache.mainForecast != null && !dim) {
-        final f = paintCache.mainForecast!;
-        _drawDashedPolyline(
-          canvas,
-          [f.a, f.b],
-          Paint()
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 1.6
-            ..color = cOk.withValues(alpha: 0.85),
         );
       }
       if (minMaxMarks && !dim) {
@@ -2054,17 +2036,6 @@ class _ChartPainter extends CustomPainter {
             ..color = s.color.withValues(alpha: isFocus ? 0.72 : 0.45),
         );
       }
-      if (forecastLine && geom.forecastSeg != null && (focus == null || isFocus)) {
-        final f = geom.forecastSeg!;
-        _drawDashedPolyline(
-          canvas,
-          [f.a, f.b],
-          Paint()
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = isFocus ? 1.8 : 1.2
-            ..color = s.color.withValues(alpha: isFocus ? 0.85 : 0.5),
-        );
-      }
       if (minMaxMarks && (focus == null || isFocus)) {
         final showBadge = isFocus || (!showTime && series.length == 1);
         if (geom.maxPt != null) {
@@ -2112,7 +2083,8 @@ class _ChartPainter extends CustomPainter {
         avgLine != old.avgLine ||
         compare != old.compare ||
         minMaxMarks != old.minMaxMarks ||
-        forecastLine != old.forecastLine;
+        forecastLine != old.forecastLine ||
+        forecastSpans != old.forecastSpans;
   }
 }
 

@@ -19,6 +19,11 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class BrowserService : AccessibilityService() {
+  companion object {
+    @Volatile
+    var connected = false
+  }
+
   private val dbExec = Executors.newSingleThreadExecutor()
   private var activeBrowser = ""
   private var activeDomain = ""
@@ -124,6 +129,12 @@ class BrowserService : AccessibilityService() {
 
   override fun onServiceConnected() {
     super.onServiceConnected()
+    connected = true
+  }
+
+  override fun onUnbind(intent: android.content.Intent?): Boolean {
+    connected = false
+    return super.onUnbind(intent)
   }
 
   override fun onInterrupt() {
@@ -131,6 +142,7 @@ class BrowserService : AccessibilityService() {
   }
 
   override fun onDestroy() {
+    connected = false
     flushActive(System.currentTimeMillis(), force = true)
     dbExec.shutdown()
     try {

@@ -25,6 +25,7 @@ import 'updater.dart';
 import 'android_collector.dart';
 import 'categories_ui.dart';
 import 'prefs.dart';
+import 'projection.dart';
 import 'package:path_provider/path_provider.dart';
 import 'posix.dart';
 import 'haptics.dart';
@@ -408,8 +409,44 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
 
   int get dayCount => DateTime.utc(to.year, to.month, to.day).difference(DateTime.utc(from.year, from.month, from.day)).inDays + 1;
 
-  void loadChart({bool force = false}) {
+  Projection forecast = Projection.empty;
+
+  /// Forecast of the main time line: future and the time before the first data.
+  Projection _buildForecast() {
+    if (!ViewPrefs.forecastLine || !showTime) return Projection.empty;
     final total = dayCount * 86400;
+    if (total > 31 * 86400) return Projection.empty;
+    final now = DateTime.now();
+    final nowSec = now.difference(from).inSeconds;
+    final firstData = usage.firstDataSec(from, devices: selectedDevices);
+    if (firstData == null) return Projection.empty;
+    final histFirst = DateTime(now.year, now.month, now.day - 42);
+    final hist = usage.contribs(histFirst, 0, 42 * 86400, 6, false, devices: selectedDevices).where((c) => appAllowed(c.app)).toList();
+    return Projection.build(
+      hist: hist,
+      histFirst: histFirst,
+      first: from,
+      fromSec: 0,
+      toSec: chartTotal,
+      nowSec: nowSec,
+      firstDataSec: firstData,
+    );
+  }
+
+  /// Chart length; with the forecast on and the range reaching today it
+  /// continues a little into the future.
+  int get chartTotal {
+    final base = dayCount * 86400;
+    if (!ViewPrefs.forecastLine || !showTime || base > 31 * 86400) return base;
+    final today = DateTime.now();
+    final end = DateTime(to.year, to.month, to.day);
+    if (end.isBefore(DateTime(today.year, today.month, today.day))) return base;
+    final extra = math.min(7, math.max(1, (dayCount / 4).ceil()));
+    return base + extra * 86400;
+  }
+
+  void loadChart({bool force = false}) {
+    final total = chartTotal;
     final sp = viewTo - viewFrom;
     final useSess = sp <= 7 * 86400;
     final bin = math.max(1, (viewBucket / 300).round());
@@ -440,6 +477,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
     prevSysPts = (wantSys && ViewPrefs.compare) ? usage.sysPoints(prevFrom(), w0, w1, devices: selectedDevices) : [];
     prevStatPts = (resSel.any(statMetricIds.contains) && ViewPrefs.compare) ? usage.statPoints(prevFrom(), w0, w1, bin, devices: selectedDevices) : [];
     _cachedSeriesKey = '';
+    forecast = _buildForecast();
     for (final r in presenceRows) {
       if (r.name.isEmpty && r.clientId.isNotEmpty) resolveRpcName(r.clientId);
     }
@@ -1098,6 +1136,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
     DeviceIconPrefs.rev.removeListener(onColumnsChanged);
     Categories.list.removeListener(onViewChanged);
     P2pSync.instance.version.removeListener(onViewChanged);
+    P2pSync.instance.remoteUpdate.removeListener(onRemoteUpdate);
     tableHScroll.dispose();
     vScroll.dispose();
     shellFocus.dispose();
@@ -2689,6 +2728,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
         }),
         popRow(tr('optChartForecast'), ViewPrefs.forecastLine, () {
           ViewPrefs.update(forecast: !ViewPrefs.forecastLine);
+          loadChart(force: true);
           set(() {});
         }),
         popRow(tr('optTipAllLines'), ViewPrefs.tipAllLines, () {
@@ -3008,7 +3048,8 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
           ActivityChart(
             key: chartKey,
             first: from,
-            total: dayCount * 86400,
+            total: chartTotal,
+            forecast: forecast,
             contribs: contribs,
             presence: [for (final r in presenceRows) presenceMark(r)],
             siteContribs: siteContribs,
@@ -5890,16 +5931,16 @@ class _AutoScrollOriginPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final c = Offset(size.width / 2, size.height / 2);
     final r = size.width / 2 - 1;
-    canvas.drawCircle(c, r, Paint()..color = const Color(0xFF1A1D21));
+    canvas.drawCircle(c, r, Paint()..color = const Color(0xFFE8EAED));
     canvas.drawCircle(
       c,
       r,
       Paint()
-        ..color = cPrimary.withValues(alpha: 0.85)
+        ..color = const Color(0xFF5F6368)
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.4,
+        ..strokeWidth = 1.2,
     );
-    final fg = Paint()..color = cPrimary;
+    final fg = Paint()..color = const Color(0xFF3C4043);
     canvas.drawCircle(c, 2.2, fg);
     void arrow(double dx, double dy) {
       final px = -dy;

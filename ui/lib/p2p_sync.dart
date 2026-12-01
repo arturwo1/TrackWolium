@@ -20,6 +20,15 @@ class LocalAddress {
   final bool virtual;
 }
 
+class RemoteUpdate {
+  const RemoteUpdate(this.info, this.progress, this.done, this.ok);
+
+  final UpdateInfo info;
+  final double progress;
+  final bool done;
+  final bool ok;
+}
+
 class PeerDevice {
   PeerDevice({
     required this.id,
@@ -89,6 +98,7 @@ class P2pSync {
   P2pSync._();
   static final P2pSync instance = P2pSync._();
 
+  final ValueNotifier<RemoteUpdate?> remoteUpdate = ValueNotifier<RemoteUpdate?>(null);
   final ValueNotifier<List<PeerDevice>> peers = ValueNotifier<List<PeerDevice>>([]);
   final ValueNotifier<String?> activePin = ValueNotifier<String?>(null);
   final ValueNotifier<int> version = ValueNotifier<int>(0);
@@ -541,7 +551,12 @@ class P2pSync {
           _replyJson(req, 200, {'status': 'up_to_date', 'version': installedVersion()});
           return;
         }
-        unawaited(downloadAndInstall(info, (_) {}));
+        remoteUpdate.value = RemoteUpdate(info, 0, false, true);
+        unawaited(downloadAndInstall(info, (v) {
+          remoteUpdate.value = RemoteUpdate(info, v, false, true);
+        }).then((ok) {
+          remoteUpdate.value = RemoteUpdate(info, 1, true, ok);
+        }));
         _replyJson(req, 200, {'status': 'started', 'version': info.latest});
         return;
       }

@@ -1229,6 +1229,30 @@ class Usage {
     return maxSpan + (now - maxSpanAt) + 60;
   }
 
+  /// Seconds (relative to [first]) of the earliest recorded day for the
+  /// selected devices, or null when there is no data at all.
+  int? firstDataSec(DateTime first, {Set<String> devices = const {'local'}}) {
+    final db = _open();
+    if (db == null) return null;
+    String? best;
+    void take(String sql, [List<Object?> args = const []]) {
+      try {
+        final r = db.select(sql, args);
+        final v = r.isEmpty ? null : r.first['m'];
+        if (v is String && (best == null || v.compareTo(best!) < 0)) best = v;
+      } catch (_) {}
+    }
+
+    if (_hasLocal(devices)) take('SELECT MIN(day) AS m FROM timeline');
+    final remotes = _remoteIds(devices);
+    if (remotes.isNotEmpty) {
+      final ph = List.generate(remotes.length, (i) => '?${1 + i}').join(',');
+      take('SELECT MIN(day) AS m FROM remote_timeline WHERE device IN ($ph)', remotes);
+    }
+    final d = best == null ? null : DateTime.tryParse('${best}T00:00:00');
+    return d?.difference(first).inSeconds;
+  }
+
   List<Contrib> contribs(DateTime first, int w0, int w1, int bin, bool sessions, {bool realFocus = false, Set<String> devices = const {'local'}, int? startEpoch, int? endEpoch}) {
     final db = _open();
     if (db == null) return [];

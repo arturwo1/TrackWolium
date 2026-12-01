@@ -116,14 +116,15 @@ class MainActivity : FlutterActivity() {
               val si = info.resolveInfo?.serviceInfo
               si != null && si.packageName == packageName && si.name == BrowserService::class.java.name
             } ?: false
-            if (fromManager) {
+            if (fromManager || BrowserService.connected) {
               true
             } else {
               val enabled = Settings.Secure.getInt(contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0) == 1
               val list = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: ""
               val target = ComponentName(packageName, BrowserService::class.java.name)
               enabled && list.split(':').any { entry ->
-                ComponentName.unflattenFromString(entry.trim()) == target
+                val e = entry.trim()
+                ComponentName.unflattenFromString(e) == target || (e.startsWith("$packageName/") && e.endsWith("BrowserService"))
               }
             }
           } catch (_: Exception) {
