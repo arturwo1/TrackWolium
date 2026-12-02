@@ -78,19 +78,59 @@ class Projection {
 
     final out = <Contrib>[];
     final spans = <({double a, double b})>[];
+    void addSpan(int a, int b) {
+      if (spans.isNotEmpty && spans.last.b == a.toDouble()) {
+        spans[spans.length - 1] = (a: spans.last.a, b: b.toDouble());
+      } else {
+        spans.add((a: a.toDouble(), b: b.toDouble()));
+      }
+    }
+
+    if (toSec - fromSec > 31 * 86400) {
+      Map<String, List<double>> sum(Iterable<Map<String, List<double>>> slots) {
+        final m = <String, List<double>>{};
+        for (final apps in slots) {
+          apps.forEach((app, v) {
+            final t = m.putIfAbsent(app, () => [0, 0, 0]);
+            for (var i = 0; i < 3; i++) {
+              t[i] += v[i];
+            }
+          });
+        }
+        return m;
+      }
+
+      final perWd = [for (var w = 0; w < 7; w++) sum(profile[w].values)];
+      final all = sum(fallback.values);
+      var day = DateTime(first.year, first.month, first.day + (fromSec ~/ 86400));
+      for (var n = fromSec ~/ 86400; n * 86400 < toSec; n++) {
+        final ds = day.difference(first).inSeconds;
+        day = DateTime(first.year, first.month, first.day + n + 1);
+        final de = day.difference(first).inSeconds;
+        final future = ds >= nowSec;
+        final past = firstDataSec != null && de <= firstDataSec;
+        if (!future && !past) continue;
+        final wd = DateTime(first.year, first.month, first.day + n).weekday - 1;
+        final own = wdDays[wd].length;
+        final apps = own > 0 ? perWd[wd] : all;
+        final div = own > 0 ? own.toDouble() : allDays.length.toDouble();
+        addSpan(ds, de);
+        apps.forEach((app, v) {
+          for (var st = 0; st < 3; st++) {
+            final ms = (v[st] / div * level).round();
+            if (ms > 0) out.add(Contrib(ds, de, app, st, ms));
+          }
+        });
+      }
+      return Projection(out, spans);
+    }
+
     var s = (fromSec ~/ slotSec) * slotSec;
-    ({double a, double b})? open;
     for (; s < toSec; s += slotSec) {
       final e = s + slotSec;
       final future = s >= nowSec;
       final past = firstDataSec != null && e <= firstDataSec;
-      if (!future && !past) {
-        if (open != null) {
-          spans.add(open);
-          open = null;
-        }
-        continue;
-      }
+      if (!future && !past) continue;
       final t = first.add(Duration(seconds: s));
       final wd = t.weekday - 1;
       final slot = (t.hour * 3600 + t.minute * 60) ~/ slotSec;
@@ -104,7 +144,7 @@ class Projection {
         apps = fallback[slot];
         div = allDays.length.toDouble();
       }
-      open = open == null ? (a: s.toDouble(), b: e.toDouble()) : (a: open.a, b: e.toDouble());
+      addSpan(s, e);
       if (apps == null) continue;
       apps.forEach((app, v) {
         for (var st = 0; st < 3; st++) {
@@ -113,7 +153,6 @@ class Projection {
         }
       });
     }
-    if (open != null) spans.add(open);
     return Projection(out, spans);
   }
 }

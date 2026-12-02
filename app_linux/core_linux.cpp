@@ -354,6 +354,7 @@ int main(int argc, char** argv) {
         std::string lt((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
         engine.set_limits(tw::parse_limits(lt));
       }
+      tw::browser_ingest_blocked().store(exists(data + "/nobrowser"));
       if (exists(data + "/localapi")) api.start();
       else api.stop();
       if (!opt.no_db && tw::p2p_should_run(data)) p2p_bg.start();

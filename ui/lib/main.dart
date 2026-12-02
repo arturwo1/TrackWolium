@@ -414,8 +414,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
   /// Forecast of the main time line: future and the time before the first data.
   Projection _buildForecast() {
     if (!ViewPrefs.forecastLine || !showTime) return Projection.empty;
-    final total = dayCount * 86400;
-    if (total > 31 * 86400) return Projection.empty;
     final now = DateTime.now();
     final nowSec = now.difference(from).inSeconds;
     final firstData = usage.firstDataSec(from, devices: selectedDevices);
@@ -437,11 +435,11 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
   /// continues a little into the future.
   int get chartTotal {
     final base = dayCount * 86400;
-    if (!ViewPrefs.forecastLine || !showTime || base > 31 * 86400) return base;
+    if (!ViewPrefs.forecastLine || !showTime) return base;
     final today = DateTime.now();
     final end = DateTime(to.year, to.month, to.day);
     if (end.isBefore(DateTime(today.year, today.month, today.day))) return base;
-    final extra = math.min(7, math.max(1, (dayCount / 4).ceil()));
+    final extra = math.min(366, math.max(1, (dayCount / 4).ceil()));
     return base + extra * 86400;
   }
 
@@ -1218,7 +1216,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
 
   Future<void> runUpdate() async {
     final info = update;
-    if (info == null || updating) return;
+    if (info == null || updating || updateRunning) return;
     setState(() {
       updating = true;
       updateFailed = false;
@@ -4235,20 +4233,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
               onHover: autoScrollOrigin == null ? null : (e) => autoScrollCursor = e.localPosition,
               child: shell,
             ),
-            if (autoScrollOrigin != null)
-              Positioned(
-                left: autoScrollOrigin!.dx - 15,
-                top: autoScrollOrigin!.dy - 15,
-                child: IgnorePointer(
-                  child: CustomPaint(
-                    size: const Size(30, 30),
-                    painter: _AutoScrollOriginPainter(
-                      canH: tableHScroll.hasClients && tableHScroll.position.maxScrollExtent > 0,
-                      canV: !vScroll.hasClients || vScroll.position.maxScrollExtent > 0,
-                    ),
-                  ),
-                ),
-              ),
           ],
         ),
       ),
@@ -4597,6 +4581,40 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
         ],
       ),
     );
+  }
+
+  Widget collectRow(String title, String hint, String flagName) {
+    final on = !prefs.flag(flagName);
+    return Row(children: [
+      Expanded(
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
+          Text(hint, style: const TextStyle(color: cMuted, fontSize: 12)),
+        ]),
+      ),
+      Switch(
+        value: on,
+        onChanged: (v) {
+          buzz(0);
+          prefs.setFlag(flagName, !v);
+          setState(() {});
+        },
+      ),
+    ]);
+  }
+
+  Widget collectionSection() {
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text(tr('collectTitle'), style: const TextStyle(fontWeight: FontWeight.w700)),
+      const SizedBox(height: 2),
+      Text(tr('collectHint'), style: const TextStyle(color: cMuted, fontSize: 12)),
+      const SizedBox(height: 8),
+      collectRow(tr('collectBrowser'), tr('collectBrowserHint'), 'nobrowser'),
+      if (Platform.isAndroid) ...[
+        const SizedBox(height: 8),
+        collectRow(tr('collectSys'), tr('collectSysHint'), 'nosys'),
+      ],
+    ]);
   }
 
   Widget metricsSection() {
@@ -5531,6 +5549,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
           ]),
           const Divider(height: 28),
         ],
+        collectionSection(),
+        const Divider(height: 28),
         if (!Platform.isAndroid) ...[
           metricsSection(),
           const Divider(height: 28),
@@ -5932,56 +5952,6 @@ class _SmoothScrollPosition extends ScrollPositionWithSingleContext {
     super.dispose();
   }
 }
-
-class _AutoScrollOriginPainter extends CustomPainter {
-  const _AutoScrollOriginPainter({required this.canH, required this.canV});
-
-  final bool canH;
-  final bool canV;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final c = Offset(size.width / 2, size.height / 2);
-    final r = size.width / 2 - 1;
-    canvas.drawCircle(c, r, Paint()..color = const Color(0xFFE8EAED));
-    canvas.drawCircle(
-      c,
-      r,
-      Paint()
-        ..color = const Color(0xFF5F6368)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.2,
-    );
-    final fg = Paint()..color = const Color(0xFF3C4043);
-    canvas.drawCircle(c, 2.2, fg);
-    void arrow(double dx, double dy) {
-      final px = -dy;
-      final py = dx;
-      final tip = Offset(c.dx + dx * (r - 2.4), c.dy + dy * (r - 2.4));
-      final base = Offset(c.dx + dx * (r - 6.6), c.dy + dy * (r - 6.6));
-      final path = Path()
-        ..moveTo(tip.dx, tip.dy)
-        ..lineTo(base.dx + px * 2.8, base.dy + py * 2.8)
-        ..lineTo(base.dx - px * 2.8, base.dy - py * 2.8)
-        ..close();
-      canvas.drawPath(path, fg);
-    }
-
-    if (canV) {
-      arrow(0, -1);
-      arrow(0, 1);
-    }
-    if (canH) {
-      arrow(-1, 0);
-      arrow(1, 0);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _AutoScrollOriginPainter oldDelegate) =>
-      oldDelegate.canH != canH || oldDelegate.canV != canV;
-}
-
 
 class PeerSyncLine extends StatefulWidget {
   const PeerSyncLine({super.key, required this.peer});

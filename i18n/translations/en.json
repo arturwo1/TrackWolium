@@ -467,6 +467,12 @@
     "devResetIcon": "Default icon",
     "screenTime": "Screen time",
     "a11yLabel": "Wolium: website tracking",
-    "a11yDesc": "Lets Wolium see which website is open in your browser, so it can show the time spent on each site. Only the address bar and the page title are read. Everything stays on this device."
+    "a11yDesc": "Lets Wolium see which website is open in your browser, so it can show the time spent on each site. Only the address bar and the page title are read. Everything stays on this device.",
+    "collectTitle": "Data collection",
+    "collectHint": "Turn off anything you do not want recorded. Existing data stays until you delete it.",
+    "collectBrowser": "Browser sites",
+    "collectBrowserHint": "Visited sites and page titles from the browser extension or accessibility service.",
+    "collectSys": "Battery and screen events",
+    "collectSysHint": "Battery level, charging, sleep and lock periods."
   }
 }

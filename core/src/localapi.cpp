@@ -536,7 +536,7 @@ ApiReply route_api(const std::string& method, const std::string& target, const s
     if (browser.empty() || domain.empty() || ms <= 0 || ms > 3600000) {
       return {400, kJson, "{\"error\":\"bad payload\"}"};
     }
-    if (data) data->add_browser_usage(day_string(now), local_slot(now), browser, domain, title, url, ms);
+    if (data && !browser_ingest_blocked().load()) data->add_browser_usage(day_string(now), local_slot(now), browser, domain, title, url, ms);
     return {200, kJson, "{\"ok\":true}"};
   }
   if (path == "/widget") return {200, "text/html; charset=utf-8", widget_html()};

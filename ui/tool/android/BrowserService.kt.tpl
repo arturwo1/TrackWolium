@@ -156,7 +156,7 @@ class BrowserService : AccessibilityService() {
     if (event == null) return
     val now = System.currentTimeMillis()
     val dir = Sync.dir(applicationContext)
-    if (!File(dir, "consent").exists() || File(dir, "paused").exists()) {
+    if (!File(dir, "consent").exists() || File(dir, "paused").exists() || File(dir, "nobrowser").exists()) {
       flushActive(now, force = true)
       clearActive()
       return

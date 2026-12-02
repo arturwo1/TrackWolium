@@ -364,6 +364,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         std::string lt((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
         engine.set_limits(tw::parse_limits(lt));
       }
+      tw::browser_ingest_blocked().store(app::flag(L"nobrowser"));
       if (app::flag(L"localapi")) api.start();
       else api.stop();
       if (!opt.no_db && !ui_open && tw::p2p_should_run(tw::to_utf8(app::data_dir()), 0, false)) p2p_bg.start();

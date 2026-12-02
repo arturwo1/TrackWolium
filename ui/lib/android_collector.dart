@@ -241,7 +241,7 @@ CREATE TABLE IF NOT EXISTS sysmon(ts INTEGER NOT NULL, kind TEXT NOT NULL, a INT
       }
       day = dayNext;
     }
-    if (events.isNotEmpty) {
+    if (events.isNotEmpty && !Settings.load().flag('nosys')) {
       final sortedEv = [...events]..sort((a, b) => a.ms.compareTo(b.ms));
       final putSysEv = db.prepare('INSERT OR REPLACE INTO sys_events(ts, kind, duration_ms, extra) VALUES(?, ?, ?, ?)');
       int? offMs;
@@ -458,7 +458,7 @@ class AndroidCollector {
       }
       _marker.writeAsStringSync('${now.millisecondsSinceEpoch}');
       final batTs = now.millisecondsSinceEpoch ~/ 1000;
-      if (batTs - _lastBatterySample >= 60) {
+      if (batTs - _lastBatterySample >= 60 && !Settings.load().flag('nosys')) {
         _lastBatterySample = batTs;
         await bridge.sampleBattery();
       }

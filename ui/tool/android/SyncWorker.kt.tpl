@@ -404,7 +404,7 @@ object Sync {
   @Synchronized
   fun sampleBatteryNow(ctx: Context) {
     val dir = dir(ctx)
-    if (!File(dir, "consent").exists() || File(dir, "paused").exists()) return
+    if (!File(dir, "consent").exists() || File(dir, "paused").exists() || File(dir, "nosys").exists()) return
     val info = readBatteryInfo(ctx) ?: return
     val (pct, charging) = info
     val nowSec = System.currentTimeMillis() / 1000L

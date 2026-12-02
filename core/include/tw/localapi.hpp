@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <string>
 #include <vector>
 #include "tw/store.hpp"
@@ -7,6 +8,11 @@
 namespace tw {
 
 constexpr int kLocalApiPort = 9095;
+
+inline std::atomic<bool>& browser_ingest_blocked() {
+  static std::atomic<bool> blocked{false};
+  return blocked;
+}
 
 struct UsageRow {
   std::string day;

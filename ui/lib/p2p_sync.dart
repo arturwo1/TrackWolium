@@ -546,6 +546,10 @@ class P2pSync {
           _replyJson(req, 200, {'status': 'disabled'});
           return;
         }
+        if (updateRunning) {
+          _replyJson(req, 200, {'status': 'started'});
+          return;
+        }
         final info = await checkUpdate();
         if (info == null) {
           _replyJson(req, 200, {'status': 'up_to_date', 'version': installedVersion()});

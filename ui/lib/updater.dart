@@ -145,7 +145,19 @@ Future<UpdateInfo?> checkUpdate() async {
 String updateNote = '';
 String readyApk = '';
 
+bool updateRunning = false;
+
 Future<bool> downloadAndInstall(UpdateInfo info, void Function(double) progress) async {
+  if (updateRunning) return false;
+  updateRunning = true;
+  try {
+    return await _downloadAndInstall(info, progress);
+  } finally {
+    updateRunning = false;
+  }
+}
+
+Future<bool> _downloadAndInstall(UpdateInfo info, void Function(double) progress) async {
   updateNote = '';
   if (Platform.isAndroid) {
     try {
