@@ -11,6 +11,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include <chrono>
+#include <algorithm>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>

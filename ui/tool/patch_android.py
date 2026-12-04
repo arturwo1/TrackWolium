@@ -18,6 +18,7 @@ perms = [
     '<uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions"/>',
     '<uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>',
     '<uses-permission android:name="android.permission.INTERNET"/>',
+    '<uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>',
     '<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>',
     '<uses-permission android:name="android.permission.VIBRATE"/>',
     '<uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>',

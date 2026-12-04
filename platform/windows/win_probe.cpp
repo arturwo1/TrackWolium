@@ -12,6 +12,7 @@
 #include <ctime>
 #include <map>
 #include <string>
+#include <vector>
 
 #ifndef DWMWA_CLOAKED
 #define DWMWA_CLOAKED 14

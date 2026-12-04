@@ -1140,6 +1140,15 @@ class _ActivityChartState extends State<ActivityChart> {
         )
       : child;
 
+  bool _forecastIn(double a, double b) => widget.forecastLine && widget.forecast.spans.any((sp) => sp.a < b && sp.b > a);
+
+  BoxDecoration _tipDecorationFor(bool forecast) => BoxDecoration(
+        color: forecast ? Color.lerp(cBg, const Color(0xFF000000), 0.4)!.withValues(alpha: 0.86) : cBg,
+        borderRadius: BorderRadius.circular(rSm),
+        border: Border.fromBorderSide(forecast ? line.copyWith(color: line.color.withValues(alpha: 0.5)) : line),
+        boxShadow: const [BoxShadow(color: Color(0x80000000), blurRadius: 16, offset: Offset(0, 4))],
+      );
+
   BoxDecoration get _tipDecoration => BoxDecoration(
         color: cBg,
         borderRadius: BorderRadius.circular(rSm),
@@ -1164,8 +1173,9 @@ class _ActivityChartState extends State<ActivityChart> {
         constraints: BoxConstraints(maxHeight: maxH),
         child: Container(
         padding: const EdgeInsets.all(10),
-        decoration: _tipDecoration,
+        decoration: _tipDecorationFor(_forecastIn(fa, fb)),
         child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          if (_forecastIn(fa, fb)) Text(tr('forecastTag'), style: const TextStyle(color: cWarn, fontSize: 11, fontWeight: FontWeight.w800)),
           Text(rangeText(t.bucket), style: const TextStyle(color: cMuted, fontSize: 12, fontWeight: FontWeight.w700)),
           const SizedBox(height: 2),
           Text('${metricLabel(widget.metric)}: ${formatMs(b.value)}', style: const TextStyle(color: cPrimary, fontWeight: FontWeight.w900, fontSize: 15)),

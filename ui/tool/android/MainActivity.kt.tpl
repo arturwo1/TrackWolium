@@ -122,9 +122,9 @@ class MainActivity : FlutterActivity() {
               val enabled = Settings.Secure.getInt(contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0) == 1
               val list = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: ""
               val target = ComponentName(packageName, BrowserService::class.java.name)
-              enabled && list.split(':').any { entry ->
+              (enabled || list.contains(packageName)) && list.split(':').any { entry ->
                 val e = entry.trim()
-                ComponentName.unflattenFromString(e) == target || (e.startsWith("$packageName/") && e.endsWith("BrowserService"))
+                ComponentName.unflattenFromString(e) == target || (e.startsWith("$packageName/") && e.contains("BrowserService"))
               }
             }
           } catch (_: Exception) {
@@ -168,6 +168,26 @@ class MainActivity : FlutterActivity() {
             true
           } catch (ex: Exception) {
             false
+          })
+        }
+        "backgroundUnrestricted" -> {
+          result.success(try {
+            (getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).isIgnoringBatteryOptimizations(packageName)
+          } catch (_: Exception) {
+            false
+          })
+        }
+        "requestBackgroundUnrestricted" -> {
+          result.success(try {
+            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+          } catch (ex: Exception) {
+            try {
+              startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+              true
+            } catch (ex2: Exception) {
+              false
+            }
           })
         }
         "openOwnAppInfo" -> {

@@ -319,12 +319,13 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
       (Platform.isAndroid && includesLocal) ||
       peerDevices.any((d) => selectedDevices.contains(d.id) && d.platform.toLowerCase() == 'android');
 
-  Set<String> availableResourceIds() {
+  Set<String> availableResourceIds({bool sel = true}) {
     final out = <String>{
-      if (!Platform.isAndroid) ...MetricPrefs.enabled.value,
-      for (final id in allMetricIds)
-        if (resSel.contains(id)) id,
-      if (resSel.contains('battery')) 'battery',
+      if (!Platform.isAndroid && includesLocal && sel) ...MetricPrefs.enabled.value,
+      if (sel)
+        for (final id in allMetricIds)
+          if (resSel.contains(id)) id,
+      if (sel && resSel.contains('battery')) 'battery',
     };
     if (resMap.values.any((a) => a.cpuMs > 0) || resPts.any((p) => p.cpuMs > 0)) out.add('cpu');
     if (resMap.values.any((a) => a.ramN > 0) || resPts.any((p) => p.ramKb > 0)) out.add('ram');
@@ -1394,6 +1395,15 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
         globalStats = usage.globalStats(fk, tk, devices: selectedDevices, startEpoch: sEp, endEpoch: eEp, localName: deviceName(), localPlatform: Platform.operatingSystem);
         rows = prepareRows(src, fk, tk);
         loadChart(force: true);
+        final stale = [
+          for (final id in resSel)
+            if (id != 'realfocus' && ((statMetricIds.contains(id) && !_hasStatMetricData(id, sel: false)) || (!statMetricIds.contains(id) && !availableResourceIds(sel: false).contains(id)))) id,
+        ];
+        if (stale.isNotEmpty) {
+          resSel.removeAll(stale);
+          _cachedSeriesKey = '';
+          loadChart(force: true);
+        }
         rangeKey = rk;
       } else {
         rows = prepareRows(src, fk, tk);
@@ -2570,8 +2580,8 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
     );
   }
 
-  bool _hasStatMetricData(String id) {
-    if (resSel.contains(id)) return true;
+  bool _hasStatMetricData(String id, {bool sel = true}) {
+    if (sel && resSel.contains(id)) return true;
     switch (id) {
       case 'opens':
         return activityStats.opens.values.any((v) => v > 0);
@@ -3837,14 +3847,15 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
             kvRow(tr('globalBatteryDrain'), '${(d.batteryDrainTenths / 10).toStringAsFixed(1)}%'),
           const Divider(height: 16),
         ],
-        if (!Platform.isAndroid || d.afkMs > 0 || d.opens > 0 || d.notifs > 0 || d.unlocks > 0) ...[
+        if (isDesk || d.totalMs > 0 || d.afkMs > 0 || d.opens > 0 || d.notifs > 0 || d.unlocks > 0) ...[
           Text(tr('globalActivity'), style: head),
           const SizedBox(height: 2),
-          if (!Platform.isAndroid) ...[
-            if (d.focusedMs > 0 || isDesk) kvRow(tr('focused'), formatMs(d.focusedMs)),
-            if (d.visibleMs > 0 || isDesk) kvRow(tr('visibleAll'), formatMs(d.visibleMs)),
-            kvRow(!isDesk && d.focusedMs == 0 && d.visibleMs == 0 ? tr('screenTime') : tr('total'), formatMs(d.totalMs)),
-          ],
+          if (isDesk) ...[
+            kvRow(tr('focused'), formatMs(d.focusedMs)),
+            kvRow(tr('visibleAll'), formatMs(d.visibleMs)),
+            kvRow(tr('total'), formatMs(d.totalMs)),
+          ] else if (d.totalMs > 0)
+            kvRow(tr('screenTime'), formatMs(d.totalMs)),
           if (d.afkMs > 0) kvRow(tr('globalAfk'), formatMs(d.afkMs)),
           if (d.opens > 0) kvRow(tr('opens'), '${d.opens}'),
           if (d.notifs > 0) kvRow(tr('notifs'), '${d.notifs}'),
@@ -4283,6 +4294,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
   String? p2pUpdatingPeerId;
   late bool crashLogs = !prefs.flag('nocrashlogs');
   bool browserAccess = false;
+  bool bgFree = true;
 
   void copyText(String value) {
     Clipboard.setData(ClipboardData(text: value));
@@ -4504,8 +4516,11 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (!Platform.isAndroid || state != AppLifecycleState.resumed) return;
-    collector?.bridge.hasBrowserAccess().then((v) {
+    UsageBridge().hasBrowserAccess().then((v) {
       if (mounted && v != browserAccess) setState(() => browserAccess = v);
+    });
+    UsageBridge().backgroundUnrestricted().then((v) {
+      if (mounted && v != bgFree) setState(() => bgFree = v);
     });
   }
 
@@ -4603,18 +4618,36 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
     ]);
   }
 
-  Widget collectionSection() {
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Text(tr('collectTitle'), style: const TextStyle(fontWeight: FontWeight.w700)),
-      const SizedBox(height: 2),
-      Text(tr('collectHint'), style: const TextStyle(color: cMuted, fontSize: 12)),
-      const SizedBox(height: 8),
-      collectRow(tr('collectBrowser'), tr('collectBrowserHint'), 'nobrowser'),
-      if (Platform.isAndroid) ...[
-        const SizedBox(height: 8),
-        collectRow(tr('collectSys'), tr('collectSysHint'), 'nosys'),
-      ],
-    ]);
+  List<Widget> lineToggles(Set<String> en) {
+    const items = [
+      ('battery', 'nobattery', true, true),
+      ('appbattery', 'noappbattery', false, true),
+      ('opens', 'noopens', true, true),
+      ('notifs', 'nonotifs', false, true),
+      ('unlocks', 'nounlocks', false, true),
+      ('realfocus', 'noafk', true, false),
+      ('power_sleep', 'nosleep', false, true),
+      ('power_lock', 'nolock', false, true),
+      ('power_reboot', 'noreboot', false, true),
+      ('power_shutdown', 'noshutdown', false, true),
+    ];
+    final out = <Widget>[];
+    for (final it in items) {
+      if (Platform.isAndroid ? !it.$4 : !it.$3) continue;
+      final on = !en.contains(it.$2);
+      out.add(const SizedBox(height: 6));
+      out.add(Row(children: [
+        Expanded(child: Text(metricName(it.$1), style: const TextStyle(fontWeight: FontWeight.w600))),
+        Switch(
+          value: on,
+          onChanged: (v) {
+            buzz(0);
+            MetricPrefs.set(it.$2, !v);
+          },
+        ),
+      ]));
+    }
+    return out;
   }
 
   Widget metricsSection() {
@@ -4622,6 +4655,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
       valueListenable: MetricPrefs.enabled,
       builder: (context, en, _) {
         final timeOn = !en.contains('notime');
+        final ids = Platform.isAndroid ? allMetricIds.where((i) => i == 'sysram' || i == 'sysdisk').toList() : allMetricIds;
         final f = forecastDb(enabled: en, timeOn: timeOn, histRows: forecastHist[0], histDays: forecastHist[1], disks: forecastDisks == 0 ? defaultDiskCount : forecastDisks);
         String size(int b) => formatSize(b, sizeUnits());
         Widget row(String id) {
@@ -4655,7 +4689,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
             children: [
               Align(alignment: Alignment.centerLeft, child: Text(tr('metricsHint'), style: const TextStyle(color: cMuted, fontSize: 12))),
               const SizedBox(height: 6),
-              Row(children: [
+              if (!Platform.isAndroid) Row(children: [
                 Expanded(
                   child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                     Text(tr('metricsTime'), style: const TextStyle(fontWeight: FontWeight.w600)),
@@ -4673,14 +4707,15 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
               Row(children: [
                 Expanded(child: Text(tr('metricsAll'), style: const TextStyle(fontWeight: FontWeight.w700))),
                 Switch(
-                  value: allMetricIds.every(en.contains),
+                  value: ids.every(en.contains),
                   onChanged: (v) {
                     buzz(0);
-                    MetricPrefs.setAll(allMetricIds, v);
+                    MetricPrefs.setAll(ids, v);
                   },
                 ),
               ]),
-              for (final id in allMetricIds) row(id),
+              for (final id in ids) row(id),
+              ...lineToggles(en),
               const SizedBox(height: 6),
               Align(alignment: Alignment.centerLeft, child: Text(f.measured ? tr('metricsMeasured') : tr('metricsEstimated'), style: const TextStyle(color: cMuted, fontSize: 12))),
             ],
@@ -4777,7 +4812,10 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
       if (mounted) setState(() => localIps = ips);
     });
     if (Platform.isAndroid) {
-      collector?.bridge.hasBrowserAccess().then((v) {
+      UsageBridge().backgroundUnrestricted().then((v) {
+        if (mounted) setState(() => bgFree = v);
+      });
+      UsageBridge().hasBrowserAccess().then((v) {
         if (mounted) setState(() => browserAccess = v);
       });
     }
@@ -5064,6 +5102,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
           padding: const EdgeInsets.only(top: 8),
           child: Text(extStatusText!, style: TextStyle(color: extConnected ? cOk : cMuted, fontWeight: FontWeight.w700, fontSize: 12)),
         ),
+      const SizedBox(height: 8),
+      collectRow(tr('collectBrowser'), tr('collectBrowserHint'), 'nobrowser'),
     ]);
   }
 
@@ -5400,6 +5440,28 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
         if (Platform.isAndroid) ...[
           const Divider(height: 28),
           Row(children: [
+            Expanded(child: Text(tr('bgWorkTitle'), style: const TextStyle(fontWeight: FontWeight.w700))),
+            Container(width: 8, height: 8, decoration: BoxDecoration(color: bgFree ? cOk : cWarn, shape: BoxShape.circle)),
+            const SizedBox(width: 6),
+            Text(tr(bgFree ? 'bgWorkActive' : 'bgWorkInactive'), style: TextStyle(color: bgFree ? cOk : cWarn, fontWeight: FontWeight.w700, fontSize: 12)),
+          ]),
+          const SizedBox(height: 2),
+          Text(tr('bgWorkDesc'), style: const TextStyle(color: cMuted, fontSize: 12)),
+          if (!bgFree) ...[
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                icon: const Icon(Icons.battery_saver, size: 18),
+                label: Text(tr('bgWorkButton')),
+                onPressed: () async {
+                  await UsageBridge().requestBackgroundUnrestricted();
+                },
+              ),
+            ),
+          ],
+          const Divider(height: 28),
+          Row(children: [
             Expanded(child: Text(tr('browserTrackingTitle'), style: const TextStyle(fontWeight: FontWeight.w700))),
             Row(mainAxisSize: MainAxisSize.min, children: [
               Container(width: 8, height: 8, decoration: BoxDecoration(color: browserAccess ? cOk : cWarn, shape: BoxShape.circle)),
@@ -5413,13 +5475,15 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
           const SizedBox(height: 2),
           Text(tr('browserTrackingDesc'), style: const TextStyle(color: cMuted, fontSize: 12)),
           const SizedBox(height: 8),
+          collectRow(tr('collectBrowser'), tr('collectBrowserHint'), 'nobrowser'),
+          const SizedBox(height: 8),
           Wrap(spacing: 8, runSpacing: 8, children: [
             OutlinedButton.icon(
               icon: const Icon(Icons.accessibility_new, size: 18),
               label: Text(tr('browserTrackingOpenSettings')),
               onPressed: () async {
                 await collector?.bridge.openAccessibility();
-                final ok = await collector?.bridge.hasBrowserAccess() ?? false;
+                final ok = await UsageBridge().hasBrowserAccess();
                 if (mounted) setState(() => browserAccess = ok);
               },
             ),
@@ -5549,12 +5613,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
           ]),
           const Divider(height: 28),
         ],
-        collectionSection(),
+        metricsSection(),
         const Divider(height: 28),
-        if (!Platform.isAndroid) ...[
-          metricsSection(),
-          const Divider(height: 28),
-        ],
         hiddenSection(),
         Row(children: [
           Expanded(child: Text(tr('language'), style: const TextStyle(fontWeight: FontWeight.w700))),

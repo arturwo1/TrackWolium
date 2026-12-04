@@ -21,6 +21,9 @@ MetricsConfig parse_metrics(const std::string& text) {
     else if (tok == "sysram") c.sys_ram = true;
     else if (tok == "sysdisk") c.sys_disk = true;
     else if (tok == "notime") c.no_time = true;
+    else if (tok == "nobattery") c.no_battery = true;
+    else if (tok == "noopens") c.no_opens = true;
+    else if (tok == "noafk") c.no_afk = true;
   }
   return c;
 }
@@ -40,6 +43,9 @@ std::string format_metrics(const MetricsConfig& c) {
   add(c.sys_ram, "sysram");
   add(c.sys_disk, "sysdisk");
   add(c.no_time, "notime");
+  add(c.no_battery, "nobattery");
+  add(c.no_opens, "noopens");
+  add(c.no_afk, "noafk");
   return out;
 }
 

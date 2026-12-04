@@ -228,7 +228,17 @@ object Sync {
     return c
   }
 
+  private fun offTokens(dir: File?): Set<String> {
+    return try {
+      val mf = File(dir, "metrics")
+      if (mf.exists()) mf.readText().split(Regex("\\s+")).filter { it.isNotEmpty() }.toSet() else emptySet()
+    } catch (_: Exception) {
+      emptySet<String>()
+    }
+  }
+
   private fun store(db: SQLiteDatabase, spans: List<Span>, events: List<Ev>, firstDay: Calendar, lastDay: Calendar) {
+    val off = offTokens(File(db.path).parentFile)
     db.beginTransaction()
     try {
       for (s in spans) {
@@ -286,7 +296,7 @@ object Sync {
           val i = k.indexOf('\u0000')
           db.execSQL("INSERT INTO timeline(day, slot, app, state, ms) VALUES(?, ?, ?, 0, ?)", arrayOf<Any>(key, k.substring(0, i).toLong(), k.substring(i + 1), ms))
         }
-        for ((app, n) in opens) {
+        for ((app, n) in (if (off.contains("noopens")) emptyMap() else opens)) {
           db.execSQL("INSERT INTO app_stats(day, app, kind, n) VALUES(?, ?, 'opens', ?)", arrayOf<Any>(key, app, n))
         }
         var dayEvents = 0
@@ -295,8 +305,8 @@ object Sync {
         for (ev in events) {
           if (ev.ms < a || ev.ms >= b) continue
           dayEvents++
-          if (ev.type == 18) unlocks++
-          else if (ev.type == 12 && ev.pkg.isNotEmpty()) notifs[ev.pkg] = (notifs[ev.pkg] ?: 0L) + 1L
+          if (ev.type == 18 && !off.contains("nounlocks")) unlocks++
+          else if (ev.type == 12 && ev.pkg.isNotEmpty() && !off.contains("nonotifs")) notifs[ev.pkg] = (notifs[ev.pkg] ?: 0L) + 1L
         }
         if (dayEvents > 0 || unlocks > 0 || notifs.isNotEmpty()) {
           db.execSQL("DELETE FROM day_stats WHERE day = ? AND kind = 'unlocks'", arrayOf<Any>(key))
@@ -316,7 +326,7 @@ object Sync {
           17 -> if (lockStart == 0L) lockStart = ev.ms
           18 -> if (lockStart > 0L) {
             val dur = ev.ms - lockStart
-            if (dur in 1000L..7776000000L) {
+            if (dur in 1000L..7776000000L && !off.contains("nolock")) {
               db.execSQL(
                 "INSERT INTO sys_events(ts, kind, duration_ms, extra) VALUES(?, 'lock', ?, '') ON CONFLICT(ts, kind) DO UPDATE SET duration_ms = MAX(sys_events.duration_ms, excluded.duration_ms)",
                 arrayOf<Any>(lockStart / 1000L, dur)
@@ -327,7 +337,7 @@ object Sync {
           16 -> if (sleepStart == 0L) sleepStart = ev.ms
           15 -> if (sleepStart > 0L) {
             val dur = ev.ms - sleepStart
-            if (dur in 60000L..7776000000L) {
+            if (dur in 60000L..7776000000L && !off.contains("nosleep")) {
               db.execSQL(
                 "INSERT INTO sys_events(ts, kind, duration_ms, extra) VALUES(?, 'sleep', ?, '') ON CONFLICT(ts, kind) DO UPDATE SET duration_ms = MAX(sys_events.duration_ms, excluded.duration_ms)",
                 arrayOf<Any>(sleepStart / 1000L, dur)
@@ -336,7 +346,9 @@ object Sync {
             sleepStart = 0L
           }
           26 -> {
-            db.execSQL("INSERT OR IGNORE INTO sys_events(ts, kind, duration_ms, extra) VALUES(?, 'shutdown', 0, '')", arrayOf<Any>(ev.ms / 1000L))
+            if (!off.contains("noshutdown")) db.execSQL("INSERT OR IGNORE INTO sys_events(ts, kind, duration_ms, extra) VALUES(?, 'shutdown', 0, '')", arrayOf<Any>(ev.ms / 1000L))
+            lockStart = 0L
+            sleepStart = 0L
           }
         }
       }
@@ -404,7 +416,7 @@ object Sync {
   @Synchronized
   fun sampleBatteryNow(ctx: Context) {
     val dir = dir(ctx)
-    if (!File(dir, "consent").exists() || File(dir, "paused").exists() || File(dir, "nosys").exists()) return
+    if (!File(dir, "consent").exists() || File(dir, "paused").exists() || offTokens(dir).contains("nobattery")) return
     val info = readBatteryInfo(ctx) ?: return
     val (pct, charging) = info
     val nowSec = System.currentTimeMillis() / 1000L
@@ -429,6 +441,7 @@ object Sync {
   }
 
   private fun sampleBattery(ctx: Context, db: SQLiteDatabase, nowSec: Long, preRead: Pair<Int, Int>? = null): Boolean {
+    if (offTokens(dir(ctx)).contains("nobattery")) return false
     return try {
       val info = preRead ?: readBatteryInfo(ctx) ?: return false
       val (pct, charging) = info
@@ -439,8 +452,8 @@ object Sync {
       val stateFile = File(dir(ctx), "battery_state")
       db.execSQL("INSERT OR REPLACE INTO sysmon(ts, kind, a, b) VALUES(?, 'battery', ?, ?)", arrayOf<Any>(nowSec, pct, charging))
 
-      if (prevPct >= 0 && prevCharging == 0 && charging == 0 && pct < prevPct && prevTs > 0L && (nowSec - prevTs) in 30L..21600L) {
-        val dropTenths = (prevPct - pct).toLong() * 10L
+      if (!offTokens(dir(ctx)).contains("noappbattery") && prevPct >= 0 && prevCharging == 0 && charging == 0 && pct < prevPct && prevTs > 0L && (nowSec - prevTs) in 30L..21600L) {
+        val rawDropTenths = (prevPct - pct).toLong() * 10L
         val appMs = HashMap<String, Long>()
         val slotMs = HashMap<String, Long>()
         val cal = Calendar.getInstance()
@@ -475,7 +488,10 @@ object Sync {
         } finally {
           c.close()
         }
-        val totalApp = appMs.values.sum()
+        val activeSec = appMs.values.sum()
+        val idleSec = maxOf(0L, (nowSec - prevTs) - activeSec)
+        val dropTenths = if (activeSec > 0L) rawDropTenths * 10L * activeSec / (10L * activeSec + idleSec) else 0L
+        val totalApp = activeSec
         if (totalApp > 0L && dropTenths > 0L) {
           val shares = appMs.entries.map {
             val num = dropTenths * it.value
@@ -564,7 +580,7 @@ object Sync {
         val bootSec = nowSec - (SystemClock.elapsedRealtime() / 1000L)
         val bootFile = File(dir, "boot_id")
         val prevBoot = if (bootFile.exists()) bootFile.readText().trim().toLongOrNull() else null
-        if (prevBoot != null && kotlin.math.abs(bootSec - prevBoot) > 60L) {
+        if (prevBoot != null && kotlin.math.abs(bootSec - prevBoot) > 60L && !offTokens(dir).contains("noreboot")) {
           db.execSQL("INSERT OR IGNORE INTO sys_events(ts, kind, duration_ms, extra) VALUES(?, 'reboot', 0, '')", arrayOf<Any>(bootSec))
         }
         bootFile.writeText(bootSec.toString())

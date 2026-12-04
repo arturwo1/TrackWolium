@@ -332,6 +332,12 @@ class StatPoint {
   final int count;
 }
 
+int _clipMs(int ts, int durMs, int a, int b) {
+  final s = math.max(ts, a);
+  final e = math.min(ts + durMs ~/ 1000, b);
+  return e > s ? (e - s) * 1000 : 0;
+}
+
 class Usage {
   Database? _db;
 
@@ -1538,11 +1544,14 @@ class Usage {
         gs.batteryDrainTenths += n;
       }
       try {
-        for (final r in db.select('SELECT kind, duration_ms FROM sys_events WHERE ts >= ?1 AND ts < ?2', [epStart, epEnd])) {
+        for (final r in db.select('SELECT ts, kind, duration_ms FROM sys_events WHERE ts < ?2 AND ts + duration_ms / 1000 >= ?1', [epStart, epEnd])) {
           final k = r['kind'] as String;
           final p = gs.power.putIfAbsent(k, GlobalPowerRow.new);
           p.count++;
-          p.durationMs += r['duration_ms'] as int;
+          p.durationMs += _clipMs(r['ts'] as int, r['duration_ms'] as int, epStart, epEnd);
+        }
+        for (final p in gs.power.values) {
+          p.durationMs = math.min(p.durationMs, (epEnd - epStart) * 1000);
         }
       } catch (_) {}
       void fillLocalSys(Iterable<Row> rows) {
@@ -1593,11 +1602,14 @@ class Usage {
         gs.batteryDrainTenths += n;
       }
       try {
-        for (final r in db.select('SELECT kind, duration_ms FROM remote_sys_events WHERE device = ? AND ts >= ? AND ts < ?', [id, epStart, epEnd])) {
+        for (final r in db.select('SELECT ts, kind, duration_ms FROM remote_sys_events WHERE device = ?3 AND ts < ?2 AND ts + duration_ms / 1000 >= ?1', [epStart, epEnd, id])) {
           final k = r['kind'] as String;
           final p = gs.power.putIfAbsent(k, GlobalPowerRow.new);
           p.count++;
-          p.durationMs += r['duration_ms'] as int;
+          p.durationMs += _clipMs(r['ts'] as int, r['duration_ms'] as int, epStart, epEnd);
+        }
+        for (final p in gs.power.values) {
+          p.durationMs = math.min(p.durationMs, (epEnd - epStart) * 1000);
         }
       } catch (_) {}
       void fillRemoteSys(Iterable<Row> rows) {

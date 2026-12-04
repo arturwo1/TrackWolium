@@ -204,8 +204,8 @@ CREATE TABLE IF NOT EXISTS sysmon(ts INTEGER NOT NULL, kind TEXT NOT NULL, a INT
           slotOpens[sk] = (slotOpens[sk] ?? 0) + 1;
         }
       }
-      opens.forEach((app, n) => putAppStat.execute([key, app, 'opens', n]));
-      slotOpens.forEach((sk, n) {
+      if (!MetricPrefs.has('noopens')) opens.forEach((app, n) => putAppStat.execute([key, app, 'opens', n]));
+      if (!MetricPrefs.has('noopens')) slotOpens.forEach((sk, n) {
         final i = sk.indexOf('\u0000');
         putSlotStat.execute([key, int.parse(sk.substring(0, i)), sk.substring(i + 1), 'opens', n]);
       });
@@ -218,10 +218,10 @@ CREATE TABLE IF NOT EXISTS sysmon(ts INTEGER NOT NULL, kind TEXT NOT NULL, a INT
         if (ev.ms < aMs || ev.ms >= bMs) continue;
         dayEvents++;
         final sl = ((ev.ms - aMs) ~/ 300000).clamp(0, 287);
-        if (ev.type == evUnlock) {
+        if (ev.type == evUnlock && !MetricPrefs.has('nounlocks')) {
           unlocks++;
           slotUnlocks[sl] = (slotUnlocks[sl] ?? 0) + 1;
-        } else if (ev.type == evNotif && ev.pkg.isNotEmpty) {
+        } else if (ev.type == evNotif && ev.pkg.isNotEmpty && !MetricPrefs.has('nonotifs')) {
           notifs[ev.pkg] = (notifs[ev.pkg] ?? 0) + 1;
           final nk = '$sl\u0000${ev.pkg}';
           slotNotifs[nk] = (slotNotifs[nk] ?? 0) + 1;
@@ -241,7 +241,7 @@ CREATE TABLE IF NOT EXISTS sysmon(ts INTEGER NOT NULL, kind TEXT NOT NULL, a INT
       }
       day = dayNext;
     }
-    if (events.isNotEmpty && !Settings.load().flag('nosys')) {
+    if (events.isNotEmpty) {
       final sortedEv = [...events]..sort((a, b) => a.ms.compareTo(b.ms));
       final putSysEv = db.prepare('INSERT OR REPLACE INTO sys_events(ts, kind, duration_ms, extra) VALUES(?, ?, ?, ?)');
       int? offMs;
@@ -252,7 +252,7 @@ CREATE TABLE IF NOT EXISTS sysmon(ts INTEGER NOT NULL, kind TEXT NOT NULL, a INT
         } else if (ev.type == evScreenOn) {
           if (offMs != null) {
             final dur = ev.ms - offMs;
-            if (dur >= 60000) {
+            if (dur >= 60000 && !MetricPrefs.has('nosleep')) {
               putSysEv.execute([offMs ~/ 1000, 'sleep', dur, '']);
             }
             offMs = null;
@@ -262,13 +262,13 @@ CREATE TABLE IF NOT EXISTS sysmon(ts INTEGER NOT NULL, kind TEXT NOT NULL, a INT
         } else if (ev.type == evUnlock) {
           if (lockMs != null) {
             final dur = ev.ms - lockMs;
-            if (dur >= 1000) {
+            if (dur >= 1000 && !MetricPrefs.has('nolock')) {
               putSysEv.execute([lockMs ~/ 1000, 'lock', dur, '']);
             }
             lockMs = null;
           }
         } else if (ev.type == evShutdown) {
-          putSysEv.execute([ev.ms ~/ 1000, 'shutdown', 0, '']);
+          if (!MetricPrefs.has('noshutdown')) putSysEv.execute([ev.ms ~/ 1000, 'shutdown', 0, '']);
           offMs = null;
           lockMs = null;
         }
@@ -297,6 +297,10 @@ class UsageBridge {
   Future<bool> hasBrowserAccess() async => (await _channel.invokeMethod<bool>('hasBrowserAccess')) ?? false;
 
   Future<void> openAccessibility() async => _channel.invokeMethod('openAccessibility');
+
+  Future<bool> backgroundUnrestricted() async => (await _channel.invokeMethod<bool>('backgroundUnrestricted')) ?? false;
+
+  Future<void> requestBackgroundUnrestricted() async => _channel.invokeMethod('requestBackgroundUnrestricted');
 
   Future<List<UsageEvent>> events(int fromMs, int toMs) async {
     final raw = await _channel.invokeMethod<List<dynamic>>('events', {'from': fromMs, 'to': toMs}) ?? const [];
@@ -458,7 +462,7 @@ class AndroidCollector {
       }
       _marker.writeAsStringSync('${now.millisecondsSinceEpoch}');
       final batTs = now.millisecondsSinceEpoch ~/ 1000;
-      if (batTs - _lastBatterySample >= 60 && !Settings.load().flag('nosys')) {
+      if (batTs - _lastBatterySample >= 60 && !MetricPrefs.has('nobattery')) {
         _lastBatterySample = batTs;
         await bridge.sampleBattery();
       }

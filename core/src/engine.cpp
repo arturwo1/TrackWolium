@@ -251,7 +251,7 @@ void Engine::sample_metrics(TimePoint now, const std::vector<AppSample>& samples
 }
 
 void Engine::sample_battery(TimePoint now, const SysStat* cached_sys) {
-  if (metrics_.no_time || !probe_->supports_metrics()) return;
+  if (metrics_.no_time || metrics_.no_battery || !probe_->supports_metrics()) return;
   if (!cached_sys && bat_started_ && now - last_bat_ < Duration(60000)) return;
   bat_started_ = true;
   last_bat_ = now;
@@ -385,7 +385,7 @@ void Engine::step(TimePoint now) {
         bat_slot_ms_[{slot_fn_(), iv.app}] += w;
       }
     }
-    if (afk_threshold_.count() > 0 && !metrics_.no_time && !intervals.empty()) {
+    if (afk_threshold_.count() > 0 && !metrics_.no_time && !metrics_.no_afk && !intervals.empty()) {
       long long idle = probe_->idle_ms();
       if (idle >= afk_threshold_.count()) {
         for (const auto& iv : intervals) {
@@ -413,7 +413,7 @@ void Engine::step(TimePoint now) {
           if (prev_open_apps_.count(app) == 0) {
             auto prev_t = last_open_at_.find(app);
             bool transient = prev_t != last_open_at_.end() && (now - prev_t->second) < Duration(10000);
-            if (!transient) {
+            if (!transient && !metrics_.no_opens) {
               pending_app_stats_[{app, "opens"}] += 1;
               pending_slot_stats_[{slot, app, "opens"}] += 1;
             }
