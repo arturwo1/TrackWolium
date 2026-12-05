@@ -309,6 +309,32 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
   bool get showMultiState => !Platform.isAndroid || !isLocalOnly;
   bool get realFocusAvailable => showMultiState && (!MetricPrefs.has('notime') || !isLocalOnly);
 
+  static const _lineTokens = {
+    'time': 'notime',
+    'realfocus': 'noafk',
+    'opens': 'noopens',
+    'notifs': 'nonotifs',
+    'unlocks': 'nounlocks',
+    'battery': 'nobattery',
+    'appbattery': 'noappbattery',
+    'power_sleep': 'nosleep',
+    'power_lock': 'nolock',
+    'power_reboot': 'noreboot',
+    'power_shutdown': 'noshutdown',
+  };
+
+  /// A line is hidden when its collection is switched off and only this
+  /// device is shown (other devices may still hold data for it).
+  bool lineBlocked(String id) {
+    if (!isLocalOnly) return false;
+    final t = _lineTokens[id];
+    if (t != null) return MetricPrefs.has(t);
+    if (allMetricIds.contains(id)) return !MetricPrefs.has(id);
+    return false;
+  }
+
+  bool get timeShown => showTime && !lineBlocked('time');
+
   bool availableBattery() =>
       sysPts.any((p) => p.kind == 'battery') ||
       globalStats.any((g) => g.batteryPct >= 0 || g.batteryDrainTenths > 0) ||
@@ -414,7 +440,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
 
   /// Forecast of the main time line: future and the time before the first data.
   Projection _buildForecast() {
-    if (!ViewPrefs.forecastLine || !showTime) return Projection.empty;
+    if (!ViewPrefs.forecastLine || !timeShown) return Projection.empty;
     final now = DateTime.now();
     final nowSec = now.difference(from).inSeconds;
     final firstData = usage.firstDataSec(from, devices: selectedDevices);
@@ -436,7 +462,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
   /// continues a little into the future.
   int get chartTotal {
     final base = dayCount * 86400;
-    if (!ViewPrefs.forecastLine || !showTime) return base;
+    if (!ViewPrefs.forecastLine || !timeShown) return base;
     final today = DateTime.now();
     final end = DateTime(to.year, to.month, to.day);
     if (end.isBefore(DateTime(today.year, today.month, today.day))) return base;
@@ -2165,7 +2191,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
       child: Row(mainAxisSize: MainAxisSize.min, children: [
         Container(width: 8, height: 8, decoration: BoxDecoration(color: c, shape: BoxShape.circle)),
         const SizedBox(width: 6),
-        Flexible(child: EllipsisText(r.now == null ? '-' : stateText(r.now), style: TextStyle(color: c, fontWeight: FontWeight.w700))),
+        Flexible(child: EllipsisText(r.now == null ? tr('stateClosed') : stateText(r.now), style: TextStyle(color: c, fontWeight: FontWeight.w700))),
       ]),
     );
   }
@@ -2278,7 +2304,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
   }
 
   String chartHeading() {
-    if (showTime) {
+    if (timeShown) {
       switch (metric) {
         case Metric.focused:
           return tr('chartTitle');
@@ -2608,13 +2634,13 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
     await popover(ctx, (set) {
       final avail = availableResourceIds();
       final showBat = availableBattery();
-      final statIds = [for (final id in statMetricIds) if ((id != 'appbattery' || showBat) && _hasStatMetricData(id)) id];
+      final statIds = [for (final id in statMetricIds) if ((id != 'appbattery' || showBat) && !lineBlocked(id) && _hasStatMetricData(id)) id];
       final baseIds = showMultiState ? const [...allMetricIds, 'battery'] : const ['battery'];
-      final ids = [for (final id in baseIds) if (avail.contains(id)) id];
+      final ids = [for (final id in baseIds) if (avail.contains(id) && !lineBlocked(id)) id];
       final q = searchCtl.text.trim().toLowerCase();
       bool matchesLabel(String label) => q.isEmpty || label.toLowerCase().contains(q);
-      final showTimeMatch = matchesLabel(tr('lineTime'));
-      final showRealMatch = realFocusAvailable && matchesLabel(tr('lineRealFocus'));
+      final showTimeMatch = !lineBlocked('time') && matchesLabel(tr('lineTime'));
+      final showRealMatch = realFocusAvailable && !lineBlocked('realfocus') && matchesLabel(tr('lineRealFocus'));
       final filteredStats = [for (final id in statIds) if (matchesLabel(metricName(id))) id];
       final filteredIds = [for (final id in ids) if (matchesLabel(metricName(id))) id];
 
@@ -2769,7 +2795,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
           padding: const EdgeInsets.fromLTRB(14, 0, 14, 6),
           child: Text(tr('optFilterHint'), style: const TextStyle(color: cMuted, fontSize: 11)),
         ),
-        if (showTime) lineFilterRow('time', metricLabel(metric), cPrimary, ctls, set),
+        if (timeShown) lineFilterRow('time', metricLabel(metric), cPrimary, ctls, set),
         for (final s in _cachedSeries) lineFilterRow(s.id, s.label, s.color, ctls, set),
         const SizedBox(height: 6),
       ]);
@@ -2889,13 +2915,14 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
 
   Widget chartPanelBody(bool narrow) {
     final avail = availableResourceIds();
-    final hasRealFocus = resSel.contains('realfocus') && realFocusAvailable;
-    final activeStat = [for (final id in statMetricIds) if (resSel.contains(id)) id];
+    final hasRealFocus = resSel.contains('realfocus') && realFocusAvailable && !lineBlocked('realfocus');
+    final activeStat = [for (final id in statMetricIds) if (resSel.contains(id) && !lineBlocked(id)) id];
     const multiIds = [...allMetricIds, 'battery'];
     final activeRes = showMultiState
-        ? [for (final id in multiIds) if (resSel.contains(id) && avail.contains(id)) id]
-        : [if (resSel.contains('battery') && avail.contains('battery')) 'battery'];
-    final lineCount = (showTime ? 1 : 0) + (hasRealFocus ? 1 : 0) + activeStat.length + activeRes.length;
+        ? [for (final id in multiIds) if (resSel.contains(id) && avail.contains(id) && !lineBlocked(id)) id]
+        : [if (resSel.contains('battery') && avail.contains('battery') && !lineBlocked('battery')) 'battery'];
+    final selEff = {...resSel}..removeWhere(lineBlocked);
+    final lineCount = (timeShown ? 1 : 0) + (hasRealFocus ? 1 : 0) + activeStat.length + activeRes.length;
     final noLines = lineCount == 0;
     final devNames = {
       'local': deviceName(),
@@ -2914,7 +2941,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
         if (ViewPrefs.compare) {
           if (activeRes.isNotEmpty) {
             for (final s in buildSeries(
-              ids: resSel,
+              ids: selEff,
               pts: prevResPts,
               sys: prevSysPts,
               only: only,
@@ -2927,7 +2954,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
           }
           if (activeStat.isNotEmpty) {
             for (final s in buildStatSeries(
-              ids: resSel,
+              ids: selEff,
               pts: prevStatPts,
               w0: w0Eff,
               w1: w1Eff,
@@ -2949,7 +2976,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
           if (hasRealFocus) _buildRealFocusSeries(math.max(300, viewBucket), w0Eff, w1Eff),
           if (activeRes.isNotEmpty)
             for (final s in buildSeries(
-              ids: resSel,
+              ids: selEff,
               pts: resPts,
               sys: sysPts,
               only: only,
@@ -2960,7 +2987,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
               withPrev(s),
           if (activeStat.isNotEmpty)
             for (final s in buildStatSeries(
-              ids: resSel,
+              ids: selEff,
               pts: statPts,
               w0: w0Eff,
               w1: w1Eff,
@@ -3034,7 +3061,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
               runSpacing: 4,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                if (showTime)
+                if (timeShown)
                   HoverBox(
                     onTap: () => seriesFocus.value = null,
                     builder: (_) => Row(mainAxisSize: MainAxisSize.min, children: [
@@ -3081,7 +3108,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
             icon: iconOf,
             height: narrow ? 220 : 280,
             onView: onChartView,
-            showTime: showTime,
+            showTime: timeShown,
             onPickApp: toggleOnly,
             previous: previous,
             avgLine: ViewPrefs.avgLine,
@@ -4239,11 +4266,14 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
         },
         child: Stack(
           children: [
-            MouseRegion(
-              cursor: autoScrollOrigin != null ? SystemMouseCursors.allScroll : MouseCursor.defer,
-              onHover: autoScrollOrigin == null ? null : (e) => autoScrollCursor = e.localPosition,
-              child: shell,
-            ),
+            shell,
+            if (autoScrollOrigin != null)
+              Positioned.fill(
+                child: MouseRegion(
+                  cursor: SystemMouseCursors.allScroll,
+                  onHover: (e) => autoScrollCursor = e.localPosition,
+                ),
+              ),
           ],
         ),
       ),
@@ -4275,6 +4305,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
   final metricsUsage = Usage();
   late final List<int> forecastHist = metricsUsage.forecastHistory();
   late final int forecastDisks = metricsUsage.sysDiskCount();
+  late final Map<String, int> lineBytes = metricsUsage.lineMonthBytes();
   late bool localApi = prefs.flag('localapi');
   late bool discord = prefs.flag('discordrpc');
   String rpcStatus = '';
@@ -4600,14 +4631,14 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
 
   Widget collectRow(String title, String hint, String flagName) {
     final on = !prefs.flag(flagName);
-    return Row(children: [
+    return ToggleRow(child: Row(children: [
       Expanded(
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
           Text(hint, style: const TextStyle(color: cMuted, fontSize: 12)),
         ]),
       ),
-      Switch(
+      TapSwitch(
         value: on,
         onChanged: (v) {
           buzz(0);
@@ -4615,37 +4646,58 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
           setState(() {});
         },
       ),
-    ]);
+    ]));
   }
 
+  static const _lineItems = [
+    ('battery', 'nobattery', true, true),
+    ('appbattery', 'noappbattery', false, true),
+    ('opens', 'noopens', true, true),
+    ('notifs', 'nonotifs', false, true),
+    ('unlocks', 'nounlocks', false, true),
+    ('realfocus', 'noafk', true, false),
+    ('power_sleep', 'nosleep', false, true),
+    ('power_lock', 'nolock', false, true),
+    ('power_reboot', 'noreboot', false, true),
+    ('power_shutdown', 'noshutdown', false, true),
+  ];
+
+  static const _lineFallbackBytes = {
+    'battery': 144 * 30 * 24,
+    'appbattery': 20 * 30 * 40,
+    'opens': 60 * 30 * 44,
+    'notifs': 40 * 30 * 44,
+    'unlocks': 30 * 24,
+    'realfocus': 40 * 30 * 28,
+    'power_sleep': 4 * 30 * 28,
+    'power_lock': 10 * 30 * 28,
+    'power_reboot': 30 * 28,
+    'power_shutdown': 30 * 28,
+  };
+
+  int lineCost(String id) => lineBytes[id] ?? _lineFallbackBytes[id] ?? 0;
+
   List<Widget> lineToggles(Set<String> en) {
-    const items = [
-      ('battery', 'nobattery', true, true),
-      ('appbattery', 'noappbattery', false, true),
-      ('opens', 'noopens', true, true),
-      ('notifs', 'nonotifs', false, true),
-      ('unlocks', 'nounlocks', false, true),
-      ('realfocus', 'noafk', true, false),
-      ('power_sleep', 'nosleep', false, true),
-      ('power_lock', 'nolock', false, true),
-      ('power_reboot', 'noreboot', false, true),
-      ('power_shutdown', 'noshutdown', false, true),
-    ];
     final out = <Widget>[];
-    for (final it in items) {
+    for (final it in _lineItems) {
       if (Platform.isAndroid ? !it.$4 : !it.$3) continue;
       final on = !en.contains(it.$2);
       out.add(const SizedBox(height: 6));
-      out.add(Row(children: [
-        Expanded(child: Text(metricName(it.$1), style: const TextStyle(fontWeight: FontWeight.w600))),
-        Switch(
+      out.add(ToggleRow(child: Row(children: [
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(metricName(it.$1), style: const TextStyle(fontWeight: FontWeight.w600)),
+            Text(tr('metricsPerMonth').replaceAll('{size}', formatSize(lineCost(it.$1), sizeUnits())), style: const TextStyle(color: cMuted, fontSize: 12)),
+          ]),
+        ),
+        TapSwitch(
           value: on,
           onChanged: (v) {
             buzz(0);
             MetricPrefs.set(it.$2, !v);
           },
         ),
-      ]));
+      ])));
     }
     return out;
   }
@@ -4658,25 +4710,30 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
         final ids = Platform.isAndroid ? allMetricIds.where((i) => i == 'sysram' || i == 'sysdisk').toList() : allMetricIds;
         final f = forecastDb(enabled: en, timeOn: timeOn, histRows: forecastHist[0], histDays: forecastHist[1], disks: forecastDisks == 0 ? defaultDiskCount : forecastDisks);
         String size(int b) => formatSize(b, sizeUnits());
+        var lineTotal = 0;
+        for (final it in _lineItems) {
+          if (Platform.isAndroid ? !it.$4 : !it.$3) continue;
+          if (!en.contains(it.$2)) lineTotal += lineCost(it.$1);
+        }
         Widget row(String id) {
           final on = en.contains(id);
           var cost = f.perMetric[id] ?? 0;
           if (!on && procMetricIds.contains(id) && f.base == 0) cost += baseCost(f.rowsPerDay);
-          return Row(children: [
+          return ToggleRow(child: Row(children: [
             Expanded(
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Text(metricName(id), style: const TextStyle(fontWeight: FontWeight.w600)),
                 Text(tr('metricsPerMonth').replaceAll('{size}', size(cost)), style: const TextStyle(color: cMuted, fontSize: 12)),
               ]),
             ),
-            Switch(
+            TapSwitch(
               value: on,
               onChanged: (v) {
                 buzz(0);
                 MetricPrefs.set(id, v);
               },
             ),
-          ]);
+          ]));
         }
 
         return Theme(
@@ -4685,35 +4742,35 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
             tilePadding: EdgeInsets.zero,
             childrenPadding: EdgeInsets.zero,
             title: Text(tr('metricsTitle'), style: const TextStyle(fontWeight: FontWeight.w700)),
-            subtitle: Text(tr('metricsTotal').replaceAll('{size}', size(f.total)), style: const TextStyle(color: cMuted, fontSize: 12)),
+            subtitle: Text(tr('metricsTotal').replaceAll('{size}', size(f.total + lineTotal)), style: const TextStyle(color: cMuted, fontSize: 12)),
             children: [
               Align(alignment: Alignment.centerLeft, child: Text(tr('metricsHint'), style: const TextStyle(color: cMuted, fontSize: 12))),
               const SizedBox(height: 6),
-              if (!Platform.isAndroid) Row(children: [
+              if (!Platform.isAndroid) ToggleRow(child: Row(children: [
                 Expanded(
                   child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                     Text(tr('metricsTime'), style: const TextStyle(fontWeight: FontWeight.w600)),
                     Text(tr('metricsPerMonth').replaceAll('{size}', size(timeOn ? f.time : rowsTimeCost(f))), style: const TextStyle(color: cMuted, fontSize: 12)),
                   ]),
                 ),
-                Switch(
+                TapSwitch(
                   value: timeOn,
                   onChanged: (v) {
                     buzz(0);
                     MetricPrefs.set('notime', !v);
                   },
                 ),
-              ]),
-              Row(children: [
+              ])),
+              ToggleRow(child: Row(children: [
                 Expanded(child: Text(tr('metricsAll'), style: const TextStyle(fontWeight: FontWeight.w700))),
-                Switch(
+                TapSwitch(
                   value: ids.every(en.contains),
                   onChanged: (v) {
                     buzz(0);
                     MetricPrefs.setAll(ids, v);
                   },
                 ),
-              ]),
+              ])),
               for (final id in ids) row(id),
               ...lineToggles(en),
               const SizedBox(height: 6),
@@ -5113,16 +5170,16 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
       builder: (context, peers, _) => ValueListenableBuilder<String?>(
         valueListenable: P2pSync.instance.activePin,
         builder: (context, pin, _) => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [
+          ToggleRow(child: Row(children: [
             Expanded(child: Text(tr('p2pTitle'), style: const TextStyle(fontWeight: FontWeight.w700))),
-            Switch(
+            TapSwitch(
               value: p2pEnabled,
               onChanged: (v) async {
                 await P2pSync.instance.setEnabled(v);
                 if (mounted) setState(() => p2pEnabled = v);
               },
             ),
-          ]),
+          ])),
           Text(tr('p2pHint'), style: const TextStyle(color: cMuted, fontSize: 12)),
           if (localIps.isNotEmpty) ...[
             const SizedBox(height: 6),
@@ -5324,9 +5381,9 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
         ]),
         const Divider(height: 28),
         if (!Platform.isAndroid) ...[
-          Row(children: [
+          ToggleRow(child: Row(children: [
             Expanded(child: Text(tr('autostart'), style: const TextStyle(fontWeight: FontWeight.w700))),
-            Switch(
+            TapSwitch(
               value: auto ?? false,
               onChanged: auto == null
                   ? null
@@ -5336,7 +5393,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                       if (mounted) setState(() => auto = now);
                     },
             ),
-          ]),
+          ])),
           const Divider(height: 28),
         ],
         Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
@@ -5364,9 +5421,9 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
         ]),
         const Divider(height: 28),
         if (updaterSupported) ...[
-          Row(children: [
+          ToggleRow(child: Row(children: [
             Expanded(child: Text(tr('autoUpdate'), style: const TextStyle(fontWeight: FontWeight.w700))),
-            Switch(
+            TapSwitch(
               value: autoUpdate,
               onChanged: (v) {
                 buzz(0);
@@ -5374,7 +5431,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                 setState(() => autoUpdate = v);
               },
             ),
-          ]),
+          ])),
           const SizedBox(height: 8),
           Wrap(spacing: 12, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
             OutlinedButton(
@@ -5423,10 +5480,10 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
         const Divider(height: 28),
         limitsSection(),
         const Divider(height: 28),
-        Row(children: [
+        ToggleRow(child: Row(children: [
           Expanded(child: Text(tr('localApi'), style: const TextStyle(fontWeight: FontWeight.w700))),
-          Switch(value: localApi, onChanged: toggleApi),
-        ]),
+          TapSwitch(value: localApi, onChanged: toggleApi),
+        ])),
         Row(children: [
           Expanded(child: Text(tr('localApiShort'), style: const TextStyle(color: cMuted, fontSize: 12))),
           IconButton(
@@ -5518,16 +5575,16 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
         p2pSyncSection(),
         const Divider(height: 28),
         if (!Platform.isAndroid) ...[
-          Row(children: [
+          ToggleRow(child: Row(children: [
             Expanded(child: Text(tr('discordRpc'), style: const TextStyle(fontWeight: FontWeight.w700))),
-            Switch(
+            TapSwitch(
               value: discord,
               onChanged: (v) {
                 prefs.setFlag('discordrpc', v);
                 setState(() => discord = v);
               },
             ),
-          ]),
+          ])),
           Text(tr('discordRpcHint'), style: const TextStyle(color: cMuted, fontSize: 12)),
           if (discord) ...[
             const SizedBox(height: 8),
@@ -5556,7 +5613,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
           const Divider(height: 28),
         ],
         if (Platform.isAndroid) ...[
-          Row(children: [
+          SelectRow(child: Row(children: [
             Expanded(
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Text(tr('androidControlsTitle'), style: const TextStyle(fontWeight: FontWeight.w700)),
@@ -5575,9 +5632,9 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                 setState(() {});
               },
             ),
-          ]),
+          ])),
           const Divider(height: 28),
-          Row(children: [
+          SelectRow(child: Row(children: [
             Expanded(child: Text(tr('hapticsTitle'), style: const TextStyle(fontWeight: FontWeight.w700))),
             SelectBox<int>(
               value: hapticLevel,
@@ -5593,16 +5650,16 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                 setState(() {});
               },
             ),
-          ]),
+          ])),
           const Divider(height: 28),
-          Row(children: [
+          ToggleRow(child: Row(children: [
             Expanded(
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Text(tr('crashLogsTitle'), style: const TextStyle(fontWeight: FontWeight.w700)),
                 Text(tr('crashLogsHint'), style: const TextStyle(color: cMuted, fontSize: 12)),
               ]),
             ),
-            Switch(
+            TapSwitch(
               value: crashLogs,
               onChanged: (v) async {
                 prefs.setFlag('nocrashlogs', !v);
@@ -5610,7 +5667,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                 if (mounted) setState(() => crashLogs = v);
               },
             ),
-          ]),
+          ])),
           const Divider(height: 28),
         ],
         metricsSection(),

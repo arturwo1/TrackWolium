@@ -1657,6 +1657,51 @@ class Usage {
     }
   }
 
+  Map<String, int> lineMonthBytes() {
+    final db = _open();
+    final out = <String, int>{};
+    if (db == null) return out;
+    final now = DateTime.now();
+    final since = now.subtract(const Duration(days: 30));
+    final key = '${since.year}-${since.month.toString().padLeft(2, '0')}-${since.day.toString().padLeft(2, '0')}';
+    final sinceTs = since.millisecondsSinceEpoch ~/ 1000;
+    int dayScale(int days) => days < 1 ? 1 : (days > 30 ? 30 : days);
+    void byDay(String id, String table, String kind, int rowBytes) {
+      try {
+        final r = db.select('SELECT COUNT(*) AS c, COUNT(DISTINCT day) AS d FROM $table WHERE kind = ? AND day >= ?', [kind, key]);
+        final c = r.first['c'] as int;
+        if (c > 0) out[id] = ((out[id] ?? 0) + (c * 30 / dayScale(r.first['d'] as int) * rowBytes)).round();
+      } catch (_) {}
+    }
+
+    byDay('opens', 'slot_stats', 'opens', 44);
+    byDay('opens', 'app_stats', 'opens', 40);
+    byDay('notifs', 'slot_stats', 'notifs', 44);
+    byDay('notifs', 'app_stats', 'notifs', 40);
+    byDay('appbattery', 'slot_stats', 'battery', 44);
+    byDay('appbattery', 'app_stats', 'battery', 40);
+    byDay('unlocks', 'day_stats', 'unlocks', 24);
+    byDay('unlocks', 'slot_stats', 'unlocks', 44);
+    void byTs(String id, String table, String where, List<Object?> args, int rowBytes) {
+      try {
+        final r = db.select('SELECT COUNT(*) AS c, MIN(ts) AS m FROM $table WHERE ts >= ? AND $where', [sinceTs, ...args]);
+        final c = r.first['c'] as int;
+        final m = r.first['m'] as int?;
+        if (c > 0 && m != null) {
+          final days = dayScale(((now.millisecondsSinceEpoch ~/ 1000 - m) / 86400).ceil());
+          out[id] = ((out[id] ?? 0) + (c * 30 / days * rowBytes)).round();
+        }
+      } catch (_) {}
+    }
+
+    byTs('battery', 'sysmon', "kind = 'battery'", [], 24);
+    for (final k in const ['sleep', 'hibernate', 'lock', 'reboot', 'shutdown']) {
+      byTs('power_$k', 'sys_events', 'kind = ?', [k], 28);
+    }
+    byTs('realfocus', 'sys_events', "kind IN ('afk','idle')", [], 28);
+    return out;
+  }
+
   int sysDiskCount() {
     final db = _open();
     if (db == null) return 0;

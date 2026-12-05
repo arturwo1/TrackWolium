@@ -475,6 +475,7 @@
     "bgWorkActive": "Unrestricted",
     "bgWorkInactive": "Restricted by the system",
     "bgWorkDesc": "Without this the system may stop Wolium in the background, so battery and usage are not recorded and the phone does not sync while the app is closed.",
-    "bgWorkButton": "Allow background work"
+    "bgWorkButton": "Allow background work",
+    "stateClosed": "Closed"
   }
 }

@@ -269,6 +269,7 @@ class SelectBox<T> extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (Platform.isAndroid) {
+      context.findAncestorStateOfType<SelectRowState>()?.open = () => _openSheet(context);
       Widget? label;
       for (final item in items) {
         if (item.value == value) {
@@ -372,5 +373,79 @@ class EllipsisText extends StatelessWidget {
       waitDuration: const Duration(milliseconds: 250),
       child: w,
     );
+  }
+}
+
+
+class SelectRow extends StatefulWidget {
+  const SelectRow({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  State<SelectRow> createState() => SelectRowState();
+}
+
+class SelectRowState extends State<SelectRow> {
+  VoidCallback? open;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => open?.call(),
+      child: widget.child,
+    );
+  }
+}
+
+class ToggleRow extends StatefulWidget {
+  const ToggleRow({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  State<ToggleRow> createState() => ToggleRowState();
+}
+
+class ToggleRowState extends State<ToggleRow> {
+  bool? value;
+  ValueChanged<bool>? onChanged;
+  bool hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => hovered = true),
+      onExit: (_) => setState(() => hovered = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () {
+          final f = onChanged;
+          final v = value;
+          if (f != null && v != null) f(!v);
+        },
+        child: Container(
+          decoration: BoxDecoration(color: hovered ? cSoft : Colors.transparent, borderRadius: BorderRadius.circular(rSm)),
+          child: widget.child,
+        ),
+      ),
+    );
+  }
+}
+
+class TapSwitch extends StatelessWidget {
+  const TapSwitch({super.key, required this.value, required this.onChanged});
+
+  final bool value;
+  final ValueChanged<bool>? onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final row = context.findAncestorStateOfType<ToggleRowState>();
+    row?.value = value;
+    row?.onChanged = onChanged;
+    return Switch(value: value, onChanged: onChanged);
   }
 }

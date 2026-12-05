@@ -417,6 +417,7 @@ const strings = {
     'bgWorkInactive': 'Restricted by the system',
     'bgWorkDesc': 'Without this the system may stop Wolium in the background, so battery and usage are not recorded and the phone does not sync while the app is closed.',
     'bgWorkButton': 'Allow background work',
+    'stateClosed': 'Closed',
   },
   'ru': {
     'brandSub': 'Трекер активности',
@@ -831,5 +832,6 @@ const strings = {
     'bgWorkInactive': 'Ограничена системой',
     'bgWorkDesc': 'Без этого система может останавливать Wolium в фоне: тогда заряд и активность не записываются, а телефон не синхронизируется при закрытом приложении.',
     'bgWorkButton': 'Разрешить работу в фоне',
+    'stateClosed': 'Закрыто',
   },
 };
