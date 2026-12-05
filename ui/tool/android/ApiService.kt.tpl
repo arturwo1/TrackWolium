@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.database.sqlite.SQLiteDatabase
 import android.os.Build
 import android.os.IBinder
@@ -19,30 +20,73 @@ import java.net.Socket
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 class ApiService : Service() {
   @Volatile private var running = false
   private var server: ServerSocket? = null
   private var started = 0L
+  @Volatile private var apiOn = false
+  private val worker = Executors.newSingleThreadExecutor()
+  @Volatile private var lastRun = 0L
+  private var receiver: BroadcastReceiver? = null
 
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    if (running) return START_STICKY
-    if (!File(Sync.dir(applicationContext), "localapi").exists() || !File(Sync.dir(applicationContext), "consent").exists()) {
+    val dir = Sync.dir(applicationContext)
+    val consent = File(dir, "consent").exists()
+    val wantApi = consent && File(dir, "localapi").exists()
+    val resident = consent && File(dir, "resident").exists()
+    if (!wantApi && !resident) {
       stopSelf()
       return START_NOT_STICKY
     }
+    if (running) {
+      if (wantApi && !apiOn) {
+        apiOn = true
+        startForegroundCompat()
+        Thread { serve() }.start()
+      } else if (!wantApi && apiOn) {
+        apiOn = false
+        try {
+          server?.close()
+        } catch (ex: Exception) {
+        }
+        server = null
+        startForegroundCompat()
+      }
+      return START_STICKY
+    }
+    apiOn = wantApi
     startForegroundCompat()
     running = true
     started = System.currentTimeMillis()
-    Thread { serve() }.start()
-    Thread { refresh() }.start()
+    if (wantApi) Thread { serve() }.start()
+    registerEvents()
+    kick(true)
     return START_STICKY
+  }
+
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    try {
+      val dir = Sync.dir(applicationContext)
+      if (File(dir, "consent").exists() && (File(dir, "resident").exists() || File(dir, "localapi").exists())) {
+        androidx.work.WorkManager.getInstance(applicationContext).enqueue(androidx.work.OneTimeWorkRequestBuilder<SyncWorker>().setInitialDelay(5, java.util.concurrent.TimeUnit.SECONDS).build())
+      }
+    } catch (ex: Exception) {
+    }
+    super.onTaskRemoved(rootIntent)
   }
 
   override fun onDestroy() {
     running = false
+    try {
+      receiver?.let { unregisterReceiver(it) }
+    } catch (ex: Exception) {
+    }
+    receiver = null
+    worker.shutdown()
     try {
       server?.close()
     } catch (ex: Exception) {
@@ -51,34 +95,85 @@ class ApiService : Service() {
   }
 
   private fun startForegroundCompat() {
+    if (Build.VERSION.SDK_INT < 26 && !apiOn) return
     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     if (Build.VERSION.SDK_INT >= 26) {
       nm.createNotificationChannel(NotificationChannel("api", Sync.text(this, "apiNotifChannel"), NotificationManager.IMPORTANCE_LOW))
+      nm.createNotificationChannel(NotificationChannel("resident", Sync.text(this, "residentNotifChannel"), NotificationManager.IMPORTANCE_MIN))
     }
     val open = PendingIntent.getActivity(this, 1, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-    val n: Notification = NotificationCompat.Builder(this, "api")
+    val n: Notification = NotificationCompat.Builder(this, if (apiOn) "api" else "resident")
       .setSmallIcon(applicationInfo.icon)
-      .setContentTitle(Sync.text(this, "apiNotifText"))
+      .setContentTitle(Sync.text(this, if (apiOn) "apiNotifText" else "residentNotifText"))
       .setContentIntent(open)
       .setOngoing(true)
       .setOnlyAlertOnce(true)
-      .setPriority(NotificationCompat.PRIORITY_LOW)
+      .setPriority(if (apiOn) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_MIN)
       .setCategory(NotificationCompat.CATEGORY_SERVICE)
       .build()
     if (Build.VERSION.SDK_INT >= 34) startForeground(7, n, 1073741824) else startForeground(7, n)
   }
 
-  private fun refresh() {
-    while (running) {
-      try {
-        Sync.run(applicationContext)
-      } catch (ex: Exception) {
+  private fun registerEvents() {
+    val filter = IntentFilter().apply {
+      addAction(Intent.ACTION_SCREEN_OFF)
+      addAction(Intent.ACTION_BATTERY_LOW)
+      addAction(Intent.ACTION_BATTERY_OKAY)
+    }
+    val r = object : BroadcastReceiver() {
+      override fun onReceive(context: Context, intent: Intent) {
+        when (intent.action) {
+          Intent.ACTION_SCREEN_OFF -> kick(false)
+          Intent.ACTION_BATTERY_LOW -> notifyLowBattery()
+          Intent.ACTION_BATTERY_OKAY -> try {
+            File(Sync.dir(applicationContext), "lowsent").delete()
+          } catch (ex: Exception) {
+          }
+        }
       }
-      var waited = 0
-      while (running && waited < 60000) {
-        Thread.sleep(500)
-        waited += 500
+    }
+    receiver = r
+    registerReceiver(r, filter)
+  }
+
+  private fun kick(force: Boolean) {
+    val now = System.currentTimeMillis()
+    if (!force && now - lastRun < 600000L) return
+    lastRun = now
+    try {
+      worker.execute {
+        try {
+          Sync.run(applicationContext)
+        } catch (ex: Exception) {
+        }
+        try {
+          Sync.syncPeersQuiet(applicationContext)
+        } catch (ex: Exception) {
+        }
       }
+    } catch (ex: Exception) {
+    }
+  }
+
+  private fun notifyLowBattery() {
+    val dir = Sync.dir(applicationContext)
+    if (!File(dir, "lowbattery").exists() || File(dir, "lowsent").exists()) return
+    val sticky = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    val level = sticky?.getIntExtra("level", -1) ?: -1
+    val scale = sticky?.getIntExtra("scale", 100) ?: 100
+    val pct = if (level >= 0 && scale > 0) level * 100 / scale else -1
+    try {
+      File(dir, "lowsent").writeText("1")
+    } catch (ex: Exception) {
+    }
+    try {
+      worker.execute {
+        try {
+          Sync.sendPeerEvent(applicationContext, "{\"type\":\"battery_low\",\"pct\":$pct}")
+        } catch (ex: Exception) {
+        }
+      }
+    } catch (ex: Exception) {
     }
   }
 
@@ -118,12 +213,14 @@ class ApiService : Service() {
       val lines = headerText.split("\r\n")
       val parts = lines.firstOrNull()?.split(" ") ?: emptyList()
       var host = ""
+      var origin = ""
       var contentLen = 0
       for (l in lines.drop(1)) {
         val i = l.indexOf(':')
         if (i <= 0) continue
         val k = l.substring(0, i).trim().lowercase(Locale.ROOT)
         val v = l.substring(i + 1).trim()
+        if (k == "origin") origin = v
         if (k == "host") host = v.lowercase(Locale.ROOT)
         else if (k == "content-length") contentLen = (v.toIntOrNull() ?: 0).coerceIn(0, 16384)
       }
@@ -141,9 +238,20 @@ class ApiService : Service() {
       val response = when {
         parts.size < 3 || (method != "GET" && method != "POST" && method != "OPTIONS") || !parts[2].startsWith("HTTP/1.") || (host != "127.0.0.1:$PORT" && host != "localhost:$PORT") ->
           http(400, "{\"error\":\"bad request\"}")
-        else -> route(method, parts[1], reqBody)
+        else -> {
+          if (!parts[1].startsWith("/widget") && method == "GET" && System.currentTimeMillis() - lastRun > 30000L) {
+            lastRun = System.currentTimeMillis()
+            try {
+              Sync.run(applicationContext)
+            } catch (ex: Exception) {
+            }
+          }
+          route(method, parts[1], reqBody)
+        }
       }
-      c.getOutputStream().write(response.toByteArray(Charsets.UTF_8))
+      val extOrigin = origin.length <= 128 && (origin.startsWith("chrome-extension://") || origin.startsWith("moz-extension://")) && origin.none { it == ' ' || it == '\r' || it == '\n' }
+      val out = if (extOrigin) response.replaceFirst("Vary: Origin\r\n", "Vary: Origin\r\nAccess-Control-Allow-Origin: $origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n") else response
+      c.getOutputStream().write(out.toByteArray(Charsets.UTF_8))
       c.getOutputStream().flush()
     } catch (ex: Exception) {
     } finally {
@@ -177,7 +285,7 @@ class ApiService : Service() {
     try {
       val file = File(Sync.dir(applicationContext), "usage.db")
       if (file.exists()) {
-        val db = SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READONLY)
+        val db = Sync.busy(SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READONLY))
         try {
           block(db)
         } finally {
@@ -221,6 +329,7 @@ class ApiService : Service() {
     if (method == "OPTIONS") return http(204, "", "text/plain; charset=utf-8")
     if (method == "POST") {
       if (path != "/v1/browser") return http(404, "{\"error\":\"not found\"}")
+      if (File(Sync.dir(applicationContext), "nobrowser").exists()) return http(403, "{\"error\":\"disabled\"}")
       return try {
         val obj = org.json.JSONObject(reqBody)
         val browser = obj.optString("browser", "").trim().lowercase(Locale.ROOT).take(64)
@@ -246,7 +355,7 @@ class ApiService : Service() {
           val slot = ((cal.get(java.util.Calendar.HOUR_OF_DAY) * 3600 + cal.get(java.util.Calendar.MINUTE) * 60 + cal.get(java.util.Calendar.SECOND)) / 300).coerceIn(0, 287)
           val file = File(Sync.dir(applicationContext), "usage.db")
           file.parentFile?.mkdirs()
-          val db = SQLiteDatabase.openOrCreateDatabase(file, null)
+          val db = Sync.busy(SQLiteDatabase.openOrCreateDatabase(file, null))
           try {
             db.enableWriteAheadLogging()
             db.execSQL("CREATE TABLE IF NOT EXISTS browser_usage(day TEXT NOT NULL, browser TEXT NOT NULL, domain TEXT NOT NULL, ms INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', PRIMARY KEY(day, browser, domain)) WITHOUT ROWID")
@@ -302,8 +411,8 @@ class ApiService : Service() {
       withDb { db ->
         try {
           db.rawQuery(
-            "SELECT browser, domain, SUM(ms) AS total, MAX(title) AS title, MAX(url) AS url FROM browser_usage WHERE day >= ? AND day <= ? GROUP BY browser, domain ORDER BY total DESC LIMIT ?",
-            arrayOf(from, to, limit.toString())
+            "SELECT browser, domain, SUM(ms) AS total, (SELECT b2.title FROM browser_usage b2 WHERE b2.browser = browser_usage.browser AND b2.domain = browser_usage.domain AND b2.day >= ? AND b2.day <= ? AND b2.title <> '' ORDER BY b2.day DESC LIMIT 1) AS title, (SELECT b3.url FROM browser_usage b3 WHERE b3.browser = browser_usage.browser AND b3.domain = browser_usage.domain AND b3.day >= ? AND b3.day <= ? AND b3.url <> '' ORDER BY b3.day DESC LIMIT 1) AS url FROM browser_usage WHERE day >= ? AND day <= ? GROUP BY browser, domain ORDER BY total DESC LIMIT ?",
+            arrayOf(from, to, from, to, from, to, limit.toString())
           ).use { c ->
             while (c.moveToNext()) {
               if (!first) o.append(',')
@@ -434,7 +543,7 @@ class ApiService : Service() {
       else -> "Bad Request"
     }
     val bytes = body.toByteArray(Charsets.UTF_8).size
-    return "HTTP/1.1 $status $text\r\nContent-Type: $type\r\nContent-Length: $bytes\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n$body"
+    return "HTTP/1.1 $status $text\r\nContent-Type: $type\r\nContent-Length: $bytes\r\nVary: Origin\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n$body"
   }
 
   private fun esc(s: String): String {
@@ -479,7 +588,7 @@ class ApiService : Service() {
     try {
       val file = File(Sync.dir(applicationContext), "usage.db")
       if (file.exists()) {
-        val db = SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READONLY)
+        val db = Sync.busy(SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READONLY))
         db.rawQuery("SELECT app, state, ms FROM usage WHERE day = ?", arrayOf(day)).use { c ->
           while (c.moveToNext()) {
             val st = c.getInt(1)
@@ -524,7 +633,7 @@ class BootReceiver : BroadcastReceiver() {
     try {
       val dir = Sync.dir(context)
       if (!File(dir, "consent").exists()) return
-      if (File(dir, "localapi").exists()) ApiService.apply(context, true)
+      if (File(dir, "localapi").exists() || File(dir, "resident").exists()) ApiService.apply(context, true)
     } catch (ex: Exception) {
     }
   }

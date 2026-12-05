@@ -380,7 +380,7 @@ class P2pSync {
         _server!.listen(_handleRequest, onError: (_) {});
         _autoTimer?.cancel();
         _autoTimer = Timer.periodic(const Duration(minutes: 2), (_) {
-          if (peers.value.isNotEmpty) syncAll();
+          if (peers.value.isNotEmpty && !UiBusy.scrolling) syncAll();
         });
         return;
       } catch (_) {
@@ -439,6 +439,16 @@ class P2pSync {
     activePin.value = null;
   }
 
+  Future<String?> _readBounded(HttpRequest req, int limit) async {
+    if (req.contentLength > limit) return null;
+    final bytes = BytesBuilder(copy: false);
+    await for (final chunk in req) {
+      bytes.add(chunk);
+      if (bytes.length > limit) return null;
+    }
+    return utf8.decode(bytes.takeBytes());
+  }
+
   Future<void> _handleRequest(HttpRequest req) async {
     try {
       final path = req.uri.path;
@@ -451,7 +461,14 @@ class P2pSync {
         });
         return;
       }
-      final bodyText = await utf8.decoder.bind(req).join();
+      final authHeader = req.headers.value(HttpHeaders.authorizationHeader) ?? '';
+      final bearer = authHeader.startsWith('Bearer ') ? authHeader.substring(7).trim() : '';
+      final authed = bearer.isNotEmpty && peers.value.any((p) => p.token == bearer);
+      final bodyText = await _readBounded(req, authed ? 64 * 1024 * 1024 : 8 * 1024);
+      if (bodyText == null) {
+        _replyJson(req, 413, {'error': 'too_large'});
+        return;
+      }
       final body = bodyText.isEmpty ? <String, dynamic>{} : (jsonDecode(bodyText) as Map<String, dynamic>);
 
       if (req.method == 'POST' && path == '/p2p/pair') {
@@ -521,6 +538,31 @@ class P2pSync {
           }
         }
         _replyJson(req, 200, mine);
+        return;
+      }
+
+      if (req.method == 'POST' && path == '/p2p/event') {
+        PeerDevice? matched;
+        for (final p in peers.value) {
+          if (p.token == bearer && bearer.isNotEmpty) {
+            matched = p;
+            break;
+          }
+        }
+        if (matched == null) {
+          _replyJson(req, 401, {'error': 'unauthorized'});
+          return;
+        }
+        if (body['type'] == 'battery_low') {
+          final pct = (body['pct'] as num?)?.toInt() ?? -1;
+          final name = matched.name.isNotEmpty ? matched.name : tr('phoneFallbackName');
+          final title = tr('phoneLowTitle').replaceAll('{name}', name);
+          final text = pct >= 0 ? tr('phoneLowBody').replaceAll('{pct}', '$pct') : tr('phoneLowBodyNoPct');
+          try {
+            File('${dataDir()}${Platform.pathSeparator}phonenotice').writeAsStringSync('${title.replaceAll('\n', ' ')}\n$text');
+          } catch (_) {}
+        }
+        _replyJson(req, 200, {'ok': true});
         return;
       }
 

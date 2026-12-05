@@ -251,7 +251,7 @@ void Engine::sample_metrics(TimePoint now, const std::vector<AppSample>& samples
 }
 
 void Engine::sample_battery(TimePoint now, const SysStat* cached_sys) {
-  if (metrics_.no_time || metrics_.no_battery || !probe_->supports_metrics()) return;
+  if (metrics_.no_battery || !probe_->supports_metrics()) return;
   if (!cached_sys && bat_started_ && now - last_bat_ < Duration(60000)) return;
   bat_started_ = true;
   last_bat_ = now;
@@ -426,8 +426,8 @@ void Engine::step(TimePoint now) {
     if (metrics_.any()) sample_metrics(now, samples);
     else sample_battery(now, nullptr);
     auto sevs = probe_->take_sys_events();
-    if (!sevs.empty()) {
-      pending_sys_events_.insert(pending_sys_events_.end(), sevs.begin(), sevs.end());
+    for (auto& ev : sevs) {
+      if (!metrics_.blocks_event(ev.kind)) pending_sys_events_.push_back(std::move(ev));
     }
     bool focus_changed = flush_started_ && focus != last_focus_;
     last_focus_ = focus;
@@ -469,7 +469,7 @@ void Engine::flush() {
 }
 
 void Engine::record_sys_event(const SysEvent& ev) {
-  if (ev.kind.empty() || ev.ts <= 0) return;
+  if (ev.kind.empty() || ev.ts <= 0 || metrics_.blocks_event(ev.kind)) return;
   pending_sys_events_.push_back(ev);
 }
 

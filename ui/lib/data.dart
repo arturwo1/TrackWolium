@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'dart:math' as math;
@@ -360,14 +361,23 @@ class Usage {
   List<String> days() {
     final db = _open();
     if (db == null) return [];
-    try {
-      return db
-          .select('SELECT DISTINCT day FROM usage ORDER BY day DESC LIMIT 60')
-          .map((r) => r['day'] as String)
-          .toList();
-    } catch (_) {
-      return [];
+    final out = <String>{};
+    for (final q in const [
+      'SELECT DISTINCT day FROM usage ORDER BY day DESC LIMIT 60',
+      'SELECT DISTINCT day FROM app_stats ORDER BY day DESC LIMIT 60',
+      'SELECT DISTINCT day FROM res ORDER BY day DESC LIMIT 60',
+      "SELECT DISTINCT strftime('%Y-%m-%d', ts, 'unixepoch', 'localtime') AS day FROM sysmon ORDER BY ts DESC LIMIT 4000",
+      "SELECT DISTINCT strftime('%Y-%m-%d', ts, 'unixepoch', 'localtime') AS day FROM sys_events ORDER BY ts DESC LIMIT 4000",
+    ]) {
+      try {
+        for (final r in db.select(q)) {
+          final d = r['day'] as String?;
+          if (d != null && d.isNotEmpty) out.add(d);
+        }
+      } catch (_) {}
     }
+    final list = out.toList()..sort((a, b) => b.compareTo(a));
+    return list.length > 60 ? list.sublist(0, 60) : list;
   }
 
   List<DeviceInfo> devices() {
@@ -1235,8 +1245,6 @@ class Usage {
     return maxSpan + (now - maxSpanAt) + 60;
   }
 
-  /// Seconds (relative to [first]) of the earliest recorded day for the
-  /// selected devices, or null when there is no data at all.
   int? firstDataSec(DateTime first, {Set<String> devices = const {'local'}}) {
     final db = _open();
     if (db == null) return null;
@@ -1907,6 +1915,7 @@ class Settings {
     try {
       if (v) {
         Directory(dataDir()).createSync(recursive: true);
+        MetricPrefs.seed();
         File(_consent).writeAsStringSync('1');
       } else if (File(_consent).existsSync()) {
         File(_consent).deleteSync();
@@ -1915,16 +1924,40 @@ class Settings {
   }
 }
 
+class UiBusy {
+  static int lastScrollMs = 0;
+
+  static void touch() => lastScrollMs = DateTime.now().millisecondsSinceEpoch;
+
+  static bool get scrolling => DateTime.now().millisecondsSinceEpoch - lastScrollMs < 500;
+}
+
 class MetricPrefs {
   static final ValueNotifier<Set<String>> enabled = ValueNotifier(<String>{});
 
   static File get _file => File('${dataDir()}${Platform.pathSeparator}metrics');
 
+  static File get _marker => File('${dataDir()}${Platform.pathSeparator}metrics.init');
+
+  static void seed() {
+    try {
+      if (_marker.existsSync()) return;
+      final consent = File('${dataDir()}${Platform.pathSeparator}consent').existsSync();
+      final fresh = !consent && !_file.existsSync();
+      Directory(dataDir()).createSync(recursive: true);
+      if (fresh) _file.writeAsStringSync('${defaultOff.join(' ')}\n');
+      _marker.writeAsStringSync('1\n');
+    } catch (_) {}
+  }
+
   static void load() {
+    seed();
     try {
       enabled.value = _file.existsSync() ? _file.readAsStringSync().split(RegExp(r'\s+')).where((e) => e.isNotEmpty).toSet() : <String>{};
     } catch (_) {}
   }
+
+  static const defaultOff = ['nobattery', 'noopens', 'noafk', 'noappbattery', 'nonotifs', 'nounlocks', 'nosleep', 'nolock', 'noreboot', 'noshutdown'];
 
   static bool has(String id) => enabled.value.contains(id);
 
@@ -1948,14 +1981,21 @@ class MetricPrefs {
     _write(next);
   }
 
+  static Timer? _writeTimer;
+
   static void _write(Set<String> next) {
     enabled.value = next;
+    _writeTimer?.cancel();
+    _writeTimer = Timer(const Duration(milliseconds: 150), () => _flush(enabled.value));
+  }
+
+  static Future<void> _flush(Set<String> next) async {
     try {
       if (next.isEmpty) {
-        if (_file.existsSync()) _file.deleteSync();
+        if (await _file.exists()) await _file.delete();
       } else {
-        Directory(dataDir()).createSync(recursive: true);
-        _file.writeAsStringSync('${next.join(' ')}\n');
+        await Directory(dataDir()).create(recursive: true);
+        await _file.writeAsString('${next.join(' ')}\n');
       }
     } catch (_) {}
   }

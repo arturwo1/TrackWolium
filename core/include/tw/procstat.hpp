@@ -58,12 +58,23 @@ struct MetricsConfig {
   bool no_battery = false;
   bool no_opens = false;
   bool no_afk = false;
+  bool no_sleep = false;
+  bool no_lock = false;
+  bool no_reboot = false;
+  bool no_shutdown = false;
 
   bool any_proc() const { return cpu || ram || peak || io_read || io_write; }
   bool any_sys() const { return sys_ram || sys_disk; }
   bool any() const { return any_proc() || any_sys(); }
+  bool blocks_event(const std::string& kind) const {
+    if (kind == "sleep" || kind == "hibernate") return no_sleep;
+    if (kind == "lock") return no_lock;
+    if (kind == "reboot") return no_reboot;
+    if (kind == "shutdown") return no_shutdown;
+    return false;
+  }
   bool operator==(const MetricsConfig& o) const {
-    return cpu == o.cpu && ram == o.ram && peak == o.peak && io_read == o.io_read && io_write == o.io_write && sys_ram == o.sys_ram && sys_disk == o.sys_disk && no_time == o.no_time && no_battery == o.no_battery && no_opens == o.no_opens && no_afk == o.no_afk;
+    return cpu == o.cpu && ram == o.ram && peak == o.peak && io_read == o.io_read && io_write == o.io_write && sys_ram == o.sys_ram && sys_disk == o.sys_disk && no_time == o.no_time && no_battery == o.no_battery && no_opens == o.no_opens && no_afk == o.no_afk && no_sleep == o.no_sleep && no_lock == o.no_lock && no_reboot == o.no_reboot && no_shutdown == o.no_shutdown;
   }
   bool operator!=(const MetricsConfig& o) const { return !(*this == o); }
 };

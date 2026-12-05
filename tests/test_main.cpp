@@ -644,6 +644,11 @@ void test_metrics_config_parse() {
   CHECK(c.any_proc() && c.any_sys() && c.any());
   CHECK(tw::parse_metrics(tw::format_metrics(c)) == c);
   CHECK(!tw::parse_metrics("").any());
+  auto d = tw::parse_metrics("nosleep nolock noreboot noshutdown nobattery");
+  CHECK(d.blocks_event("sleep") && d.blocks_event("hibernate") && d.blocks_event("lock") && d.blocks_event("reboot") && d.blocks_event("shutdown") && !d.blocks_event("other"));
+  CHECK(d.no_battery && !d.no_time);
+  CHECK(tw::parse_metrics(tw::format_metrics(d)) == d);
+  CHECK(!tw::parse_metrics("").blocks_event("sleep"));
 }
 
 void test_proc_tracker() {
@@ -964,7 +969,13 @@ void test_browser_api() {
   CHECK(opt_rep.status == 204);
   std::string cors_http = tw::http_response(opt_rep.status, opt_rep.body, opt_rep.type);
   CHECK(cors_http.find("HTTP/1.1 204 No Content") != std::string::npos);
-  CHECK(cors_http.find("Access-Control-Allow-Origin: *") != std::string::npos);
+  CHECK(cors_http.find("Access-Control-Allow-Origin") == std::string::npos);
+  std::string site_http = tw::http_response(200, "{}", "application/json", "https://evil.example");
+  CHECK(site_http.find("Access-Control-Allow-Origin") == std::string::npos);
+  std::string ext_http = tw::http_response(200, "{}", "application/json", "chrome-extension://abcdef");
+  CHECK(ext_http.find("Access-Control-Allow-Origin: chrome-extension://abcdef") != std::string::npos);
+  auto origin_req = tw::parse_api_request_ex("GET /v1/summary HTTP/1.1\r\nHost: 127.0.0.1:9095\r\nOrigin: moz-extension://x\r\n\r\n", 9095);
+  CHECK(origin_req.ok && origin_req.origin == "moz-extension://x");
 
   auto r5 = tw::route_api("POST", "/v1/browser", "{\"browser\":\"chrome\",\"title\":\"Fake \\\"ms\\\":99999 title\",\"domain\":\"safe.org\",\"url\":\"https://safe.org/a/b?q=1\",\"ms\":7500}", "", store.get(), now);
   CHECK(r5.status == 200);

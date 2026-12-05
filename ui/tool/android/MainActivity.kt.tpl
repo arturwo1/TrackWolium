@@ -170,6 +170,7 @@ class MainActivity : FlutterActivity() {
             false
           })
         }
+        "aggressiveVendor" -> result.success(Sync.aggressiveVendor() && Build.VERSION.SDK_INT >= 26)
         "backgroundUnrestricted" -> {
           result.success(try {
             (getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).isIgnoringBatteryOptimizations(packageName)

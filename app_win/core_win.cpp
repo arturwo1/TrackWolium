@@ -250,6 +250,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     std::string err;
     auto store = tw::SqliteStore::open(path, &err);
     if (store) engine.set_store(std::shared_ptr<tw::IStore>(std::move(store)), tw::Duration(180000));
+    {
+      std::ifstream mf0{std::filesystem::path(app::userdata(L"metrics")), std::ios::binary};
+      std::string mt0((std::istreambuf_iterator<char>(mf0)), std::istreambuf_iterator<char>());
+      engine.set_metrics(tw::parse_metrics(mt0));
+    }
     long long now_sec = static_cast<long long>(std::time(nullptr));
     long long boot_sec = now_sec - static_cast<long long>(GetTickCount64() / 1000ULL);
     std::wstring boot_file = app::userdata(L"boot_id");
@@ -365,6 +370,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         engine.set_limits(tw::parse_limits(lt));
       }
       tw::browser_ingest_blocked().store(app::flag(L"nobrowser"));
+      {
+        std::filesystem::path pn{app::userdata(L"phonenotice")};
+        std::error_code ec;
+        if (std::filesystem::exists(pn, ec)) {
+          std::ifstream pf{pn, std::ios::binary};
+          std::string pt((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+          pf.close();
+          std::filesystem::remove(pn, ec);
+          if (!pt.empty() && pt.size() < 2048) {
+            write_text(app::userdata(L"limitnotice"), pt);
+            HWND pw = FindWindowW(app::kGuardClass, nullptr);
+            if (pw) PostMessageW(pw, app::kMsgLimit, 0, 0);
+          }
+        }
+      }
       if (app::flag(L"localapi")) api.start();
       else api.stop();
       if (!opt.no_db && !ui_open && tw::p2p_should_run(tw::to_utf8(app::data_dir()), 0, false)) p2p_bg.start();

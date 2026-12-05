@@ -24,6 +24,10 @@ MetricsConfig parse_metrics(const std::string& text) {
     else if (tok == "nobattery") c.no_battery = true;
     else if (tok == "noopens") c.no_opens = true;
     else if (tok == "noafk") c.no_afk = true;
+    else if (tok == "nosleep") c.no_sleep = true;
+    else if (tok == "nolock") c.no_lock = true;
+    else if (tok == "noreboot") c.no_reboot = true;
+    else if (tok == "noshutdown") c.no_shutdown = true;
   }
   return c;
 }
@@ -46,6 +50,10 @@ std::string format_metrics(const MetricsConfig& c) {
   add(c.no_battery, "nobattery");
   add(c.no_opens, "noopens");
   add(c.no_afk, "noafk");
+  add(c.no_sleep, "nosleep");
+  add(c.no_lock, "nolock");
+  add(c.no_reboot, "noreboot");
+  add(c.no_shutdown, "noshutdown");
   return out;
 }
 

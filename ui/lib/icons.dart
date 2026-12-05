@@ -147,17 +147,26 @@ Uint8List _png(Uint8List rgba, int w, int h) {
 }
 
 final Map<String, Uint8List?> _cache = {};
+final Map<String, int> _missing = {};
 
 Uint8List? iconPng(String path) {
   if (path.isEmpty) return null;
   if (path.endsWith('.png')) {
     final cached = _cache[path];
     if (cached != null) return cached;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final missedAt = _missing[path];
+    if (missedAt != null && now - missedAt < 30000) return null;
     try {
       final f = File(path);
-      if (!f.existsSync()) return null;
+      if (!f.existsSync()) {
+        _missing[path] = now;
+        return null;
+      }
+      _missing.remove(path);
       return _cache[path] = f.readAsBytesSync();
     } catch (_) {
+      _missing[path] = now;
       return null;
     }
   }

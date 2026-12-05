@@ -48,6 +48,10 @@ class SyncWorker(context: Context, params: WorkerParameters) : Worker(context, p
       Sync.ensurePeriod(applicationContext)
     } catch (ex: Exception) {
     }
+    try {
+      if (File(Sync.dir(applicationContext), "resident").exists()) ApiService.apply(applicationContext, true)
+    } catch (ex: Exception) {
+    }
     return Result.success()
   }
 }
@@ -239,10 +243,13 @@ object Sync {
 
   private fun store(db: SQLiteDatabase, spans: List<Span>, events: List<Ev>, firstDay: Calendar, lastDay: Calendar) {
     val off = offTokens(File(db.path).parentFile)
+    val noTime = off.contains("notime")
     db.beginTransaction()
     try {
-      for (s in spans) {
-        db.execSQL("INSERT OR REPLACE INTO sessions(app, start, stop, state) VALUES(?, ?, ?, 0)", arrayOf<Any>(s.app, s.start, s.stop))
+      if (!noTime) {
+        for (s in spans) {
+          db.execSQL("INSERT OR REPLACE INTO sessions(app, start, stop, state) VALUES(?, ?, ?, 0)", arrayOf<Any>(s.app, s.start, s.stop))
+        }
       }
       val day = firstDay.clone() as Calendar
       while (day.timeInMillis <= lastDay.timeInMillis) {
@@ -251,9 +258,13 @@ object Sync {
         val next = day.clone() as Calendar
         next.add(Calendar.DAY_OF_MONTH, 1)
         val b = next.timeInMillis
-        db.execSQL("DELETE FROM usage WHERE day = ?", arrayOf<Any>(key))
-        db.execSQL("DELETE FROM timeline WHERE day = ?", arrayOf<Any>(key))
-        db.execSQL("DELETE FROM app_stats WHERE day = ? AND kind = 'opens'", arrayOf<Any>(key))
+        if (!noTime) {
+          db.execSQL("DELETE FROM usage WHERE day = ?", arrayOf<Any>(key))
+          db.execSQL("DELETE FROM timeline WHERE day = ?", arrayOf<Any>(key))
+          db.execSQL("DELETE FROM app_stats WHERE day = ? AND kind = 'opens'", arrayOf<Any>(key))
+          db.execSQL("DELETE FROM slot_stats WHERE day = ? AND kind = 'opens'", arrayOf<Any>(key))
+        }
+        val slotOpens = HashMap<String, Long>()
         val usage = HashMap<String, Long>()
         val timeline = HashMap<String, Long>()
         val opens = HashMap<String, Long>()
@@ -271,6 +282,9 @@ object Sync {
             val prevStop = prevStopByApp[app]
             if (prevStop == null || rawStart - prevStop > 30L) {
               opens[app] = (opens[app] ?: 0L) + 1L
+              val sl = ((rawStart - aSec) / 300L).coerceIn(0L, 287L)
+              val sk = "$sl\u0000$app"
+              slotOpens[sk] = (slotOpens[sk] ?: 0L) + 1L
             }
           }
           val curPrev = prevStopByApp[app]
@@ -289,28 +303,49 @@ object Sync {
           }
         }
         cursor.close()
-        for ((app, ms) in usage) {
+        for ((app, ms) in (if (noTime) emptyMap() else usage)) {
           db.execSQL("INSERT INTO usage(day, app, state, ms) VALUES(?, ?, 0, ?)", arrayOf<Any>(key, app, ms))
         }
-        for ((k, ms) in timeline) {
+        for ((k, ms) in (if (noTime) emptyMap() else timeline)) {
           val i = k.indexOf('\u0000')
           db.execSQL("INSERT INTO timeline(day, slot, app, state, ms) VALUES(?, ?, ?, 0, ?)", arrayOf<Any>(key, k.substring(0, i).toLong(), k.substring(i + 1), ms))
         }
-        for ((app, n) in (if (off.contains("noopens")) emptyMap() else opens)) {
+        for ((app, n) in (if (noTime || off.contains("noopens")) emptyMap() else opens)) {
           db.execSQL("INSERT INTO app_stats(day, app, kind, n) VALUES(?, ?, 'opens', ?)", arrayOf<Any>(key, app, n))
+        }
+        for ((sk, n) in (if (noTime || off.contains("noopens")) emptyMap() else slotOpens)) {
+          val i = sk.indexOf('\u0000')
+          db.execSQL("INSERT INTO slot_stats(day, slot, app, kind, n) VALUES(?, ?, ?, 'opens', ?)", arrayOf<Any>(key, sk.substring(0, i).toLong(), sk.substring(i + 1), n))
         }
         var dayEvents = 0
         var unlocks = 0L
         val notifs = HashMap<String, Long>()
+        val slotUnlocks = HashMap<Long, Long>()
+        val slotNotifs = HashMap<String, Long>()
         for (ev in events) {
           if (ev.ms < a || ev.ms >= b) continue
           dayEvents++
-          if (ev.type == 18 && !off.contains("nounlocks")) unlocks++
-          else if (ev.type == 12 && ev.pkg.isNotEmpty() && !off.contains("nonotifs")) notifs[ev.pkg] = (notifs[ev.pkg] ?: 0L) + 1L
+          val sl = ((ev.ms - a) / 300000L).coerceIn(0L, 287L)
+          if (ev.type == 18 && !off.contains("nounlocks")) {
+            unlocks++
+            slotUnlocks[sl] = (slotUnlocks[sl] ?: 0L) + 1L
+          } else if (ev.type == 12 && ev.pkg.isNotEmpty() && !off.contains("nonotifs")) {
+            notifs[ev.pkg] = (notifs[ev.pkg] ?: 0L) + 1L
+            val nk = "$sl\u0000${ev.pkg}"
+            slotNotifs[nk] = (slotNotifs[nk] ?: 0L) + 1L
+          }
         }
         if (dayEvents > 0 || unlocks > 0 || notifs.isNotEmpty()) {
           db.execSQL("DELETE FROM day_stats WHERE day = ? AND kind = 'unlocks'", arrayOf<Any>(key))
           db.execSQL("DELETE FROM app_stats WHERE day = ? AND kind = 'notifs'", arrayOf<Any>(key))
+          db.execSQL("DELETE FROM slot_stats WHERE day = ? AND kind IN ('unlocks', 'notifs')", arrayOf<Any>(key))
+          for ((sl, n) in slotUnlocks) {
+            db.execSQL("INSERT INTO slot_stats(day, slot, app, kind, n) VALUES(?, ?, '', 'unlocks', ?)", arrayOf<Any>(key, sl, n))
+          }
+          for ((nk, n) in slotNotifs) {
+            val i = nk.indexOf('\u0000')
+            db.execSQL("INSERT INTO slot_stats(day, slot, app, kind, n) VALUES(?, ?, ?, 'notifs', ?)", arrayOf<Any>(key, nk.substring(0, i).toLong(), nk.substring(i + 1), n))
+          }
           if (unlocks > 0) db.execSQL("INSERT INTO day_stats(day, kind, n) VALUES(?, 'unlocks', ?)", arrayOf<Any>(key, unlocks))
           for ((app, n) in notifs) {
             db.execSQL("INSERT INTO app_stats(day, app, kind, n) VALUES(?, ?, 'notifs', ?)", arrayOf<Any>(key, app, n))
@@ -424,7 +459,7 @@ object Sync {
     if (prevPct == pct && prevCharging == charging && nowSec - prevTs < 300L) return
     dir.mkdirs()
     val file = File(dir, "usage.db")
-    val db = SQLiteDatabase.openOrCreateDatabase(file, null)
+    val db = Sync.busy(SQLiteDatabase.openOrCreateDatabase(file, null))
     try {
       db.enableWriteAheadLogging()
       db.rawQuery("PRAGMA busy_timeout=3000", null).close()
@@ -561,7 +596,7 @@ object Sync {
     val queryFrom = firstDay.timeInMillis - 3600000L
     val events = events(ctx, queryFrom, now).map { Ev(it["pkg"] as String, it["type"] as Int, it["time"] as Long) }
     val spans = build(events, now)
-    val db = SQLiteDatabase.openOrCreateDatabase(File(dir, "usage.db"), null)
+    val db = Sync.busy(SQLiteDatabase.openOrCreateDatabase(File(dir, "usage.db"), null))
     try {
       db.enableWriteAheadLogging()
       db.execSQL(SCHEMA_USAGE)
@@ -672,6 +707,45 @@ object Sync {
     }
   }
 
+  fun sendPeerEvent(ctx: Context, json: String) {
+    val dir = dir(ctx)
+    if (!File(dir, "consent").exists()) return
+    val peersFile = File(dir, "peers.json")
+    if (!peersFile.exists()) return
+    val arr = try {
+      JSONArray(peersFile.readText())
+    } catch (_: Exception) {
+      return
+    }
+    for (i in 0 until arr.length()) {
+      val p = arr.optJSONObject(i) ?: continue
+      val host = p.optString("host", "")
+      val token = p.optString("token", "")
+      if (host.isEmpty() || token.isEmpty()) continue
+      var conn: HttpURLConnection? = null
+      try {
+        conn = (URL("http://$host:${p.optInt("port", P2pStore.PORT)}/p2p/event").openConnection() as HttpURLConnection).apply {
+          requestMethod = "POST"
+          connectTimeout = 4000
+          readTimeout = 4000
+          doOutput = true
+          setRequestProperty("Content-Type", "application/json; charset=utf-8")
+          setRequestProperty("Authorization", "Bearer $token")
+        }
+        conn.outputStream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+        conn.responseCode
+      } catch (_: Exception) {
+      } finally {
+        conn?.disconnect()
+      }
+    }
+  }
+
+  fun aggressiveVendor(): Boolean {
+    val v = (Build.MANUFACTURER + " " + Build.BRAND).lowercase(Locale.ROOT)
+    return listOf("xiaomi", "redmi", "poco", "huawei", "honor", "oppo", "realme", "oneplus", "vivo", "iqoo", "samsung", "meizu", "asus", "tecno", "infinix", "itel", "transsion", "lenovo", "zte", "nubia").any { v.contains(it) }
+  }
+
   fun syncPeersQuiet(ctx: Context) {
     val dir = dir(ctx)
     if (!File(dir, "consent").exists()) return
@@ -752,7 +826,7 @@ object Sync {
       val lines = firedFile.readLines()
       if (lines.isNotEmpty() && lines[0] == day) fired.addAll(lines.drop(1))
     }
-    val db = SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
+    val db = Sync.busy(SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY))
     val hits = ArrayList<List<String>>()
     try {
       for (line in limits.readLines()) {
@@ -803,7 +877,7 @@ object Sync {
     val d = dir(ctx)
     val file = File(d, "usage.db")
     if (!file.exists()) return
-    val db = SQLiteDatabase.openOrCreateDatabase(file, null)
+    val db = Sync.busy(SQLiteDatabase.openOrCreateDatabase(file, null))
     try {
       db.enableWriteAheadLogging()
       db.execSQL(SCHEMA_APPS)
@@ -904,6 +978,14 @@ object Sync {
       if (p != q) return if (p < q) -1 else 1
     }
     return 0
+  }
+
+  fun busy(db: SQLiteDatabase): SQLiteDatabase {
+    try {
+      db.rawQuery("PRAGMA busy_timeout=3000", null).close()
+    } catch (_: Exception) {
+    }
+    return db
   }
 
   fun text(ctx: Context, key: String): String {

@@ -52,6 +52,7 @@ Future<void> main() async {
   if (Platform.isAndroid) androidBase = (await getApplicationSupportDirectory()).path;
   if (!claimSingleInstance()) exit(0);
   migrateLegacyData();
+  MetricPrefs.load();
   loadLanguage();
   await loadDefaultDeviceName();
   deviceId();
@@ -106,7 +107,7 @@ class _RootState extends State<Root> {
       startService();
       collector?.bridge.requestNotifications();
       if (Platform.isAndroid) {
-        if (settings.flag('localapi')) collector?.bridge.setApiService(true);
+        if (settings.flag('localapi') || settings.flag('resident')) collector?.bridge.setApiService(true);
         collector?.bridge.setCrashLogs(!settings.flag('nocrashlogs'));
       }
     }
@@ -323,8 +324,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
     'power_shutdown': 'noshutdown',
   };
 
-  /// A line is hidden when its collection is switched off and only this
-  /// device is shown (other devices may still hold data for it).
   bool lineBlocked(String id) {
     if (!isLocalOnly) return false;
     final t = _lineTokens[id];
@@ -398,7 +397,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
 
   List<AppUsage> prepareRows(List<AppUsage> src, String fk, String tk) {
     var list = src.where((r) => !Hidden.has(r.app)).toList();
-    final timeOn = (!Platform.isAndroid && !MetricPrefs.has('notime')) || !isLocalOnly;
+    final timeOn = !MetricPrefs.has('notime') || !isLocalOnly;
     final idle = (timeOn && (ColumnPrefs.shown('realcol') || resSel.contains('realfocus')))
         ? usage.afk(fk, tk, devices: selectedDevices)
         : <String, int>{};
@@ -438,7 +437,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
 
   Projection forecast = Projection.empty;
 
-  /// Forecast of the main time line: future and the time before the first data.
   Projection _buildForecast() {
     if (!ViewPrefs.forecastLine || !timeShown) return Projection.empty;
     final now = DateTime.now();
@@ -458,8 +456,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
     );
   }
 
-  /// Chart length; with the forecast on and the range reaching today it
-  /// continues a little into the future.
   int get chartTotal {
     final base = dayCount * 86400;
     if (!ViewPrefs.forecastLine || !timeShown) return base;
@@ -759,7 +755,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
     final raw = [
       if (Categories.list.value.isNotEmpty) 'category',
       if (liveMode) 'now',
-      if (showMultiState) ...['focused', if ((!Platform.isAndroid && !MetricPrefs.has('notime')) || !isLocalOnly) 'realcol', 'open', 'minimized', 'background'],
+      if (showMultiState) ...['focused', if (!MetricPrefs.has('notime') || !isLocalOnly) 'realcol', 'open', 'minimized', 'background'],
       'total',
       'opens',
       if (Platform.isAndroid || peerDevices.isNotEmpty || activityStats.notifs.isNotEmpty) 'notifs',
@@ -1102,13 +1098,13 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    vScroll.addListener(UiBusy.touch);
     autostartEnabled();
     to = dateOnly(DateTime.now());
     from = to;
     requestFlush();
     checkForUpdate();
     Hidden.load();
-    MetricPrefs.load();
     ColumnPrefs.load();
     ViewPrefs.load();
     DeviceIconPrefs.load();
@@ -1175,8 +1171,16 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
     super.dispose();
   }
 
+  bool _metricsPending = false;
+
   void onMetricsChanged() {
     if (!mounted) return;
+    _metricsPending = true;
+    dirty = true;
+  }
+
+  void _applyMetricsChange() {
+    _metricsPending = false;
     resSel.removeWhere((id) => id != 'battery' && id != 'realfocus' && !statMetricIds.contains(id) && !MetricPrefs.enabled.value.contains(id) && !availableResourceIds().contains(id));
     if (MetricPrefs.has('notime') && isLocalOnly) resSel.remove('realfocus');
     dirty = true;
@@ -1320,6 +1324,11 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
   }
 
   void refresh() {
+    if (tab != 0 || UiBusy.scrolling) return;
+    if (_metricsPending) {
+      _applyMetricsChange();
+      return;
+    }
     if (preset != 'custom') applyPreset(preset);
     final today = dateOnly(DateTime.now());
     final fk = keyOf(from);
@@ -1360,7 +1369,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
       });
       src = raw;
     }
-    if (changed || dirty || dbModified || l != null) {
+    if (changed || dirty || dbModified || (l != null && ticks % 5 == 0)) {
       final paths = {for (final r in src) if (r.visible > 0 || Platform.isAndroid || !isLocalOnly) r.app: r.path};
       final titles = {for (final r in src) r.app: r.title};
       if (changed || ticks % 30 == 0) {
@@ -1387,7 +1396,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
         viewTo = customChartInitTo ?? dayCount * 86400.0;
         viewBucket = bucketSecFor(viewTo - viewFrom, 600);
       }
-      final reloadHeavy = changed || dirty || (dbModified && (dayCount == 1 || ticks % every == 0)) || (l != null && ticks % every == 0);
+      final reloadHeavy = changed || dirty || (dbModified && (dayCount == 1 || ticks % every == 0)) || (l != null && ticks % (every * 6) == 0);
       if (reloadHeavy) {
         dirty = false;
         _lastDbSig = sig;
@@ -1407,7 +1416,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
           resMapByDev = wantProc
               ? {for (final dev in selectedDevices) dev: usage.resources(fk, tk, devices: {dev})}
               : {};
-          final timeOn = (!Platform.isAndroid && !MetricPrefs.has('notime')) || !isLocalOnly;
+          final timeOn = !MetricPrefs.has('notime') || !isLocalOnly;
           afkMsByDev = (timeOn && (ColumnPrefs.shown('realcol') || resSel.contains('realfocus')))
               ? {for (final dev in selectedDevices) dev: usage.afk(fk, tk, devices: {dev})}
               : {};
@@ -4307,6 +4316,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
   late final int forecastDisks = metricsUsage.sysDiskCount();
   late final Map<String, int> lineBytes = metricsUsage.lineMonthBytes();
   late bool localApi = prefs.flag('localapi');
+  late bool resident = prefs.flag('resident');
   late bool discord = prefs.flag('discordrpc');
   String rpcStatus = '';
   late int afkSeconds = readAfkSeconds();
@@ -4326,6 +4336,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
   late bool crashLogs = !prefs.flag('nocrashlogs');
   bool browserAccess = false;
   bool bgFree = true;
+  bool aggressiveOem = false;
+  late bool lowBattery = prefs.flag('lowbattery');
 
   void copyText(String value) {
     Clipboard.setData(ClipboardData(text: value));
@@ -4553,6 +4565,9 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
     UsageBridge().backgroundUnrestricted().then((v) {
       if (mounted && v != bgFree) setState(() => bgFree = v);
     });
+    UsageBridge().aggressiveVendor().then((v) {
+      if (mounted && v != aggressiveOem) setState(() => aggressiveOem = v);
+    });
   }
 
   Future<void> restartRpc() async {
@@ -4746,7 +4761,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
             children: [
               Align(alignment: Alignment.centerLeft, child: Text(tr('metricsHint'), style: const TextStyle(color: cMuted, fontSize: 12))),
               const SizedBox(height: 6),
-              if (!Platform.isAndroid) ToggleRow(child: Row(children: [
+              ToggleRow(child: Row(children: [
                 Expanded(
                   child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                     Text(tr('metricsTime'), style: const TextStyle(fontWeight: FontWeight.w600)),
@@ -4848,7 +4863,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
       if (ok != true) return;
     }
     prefs.setFlag('localapi', v);
-    if (Platform.isAndroid) collector?.bridge.setApiService(v);
+    if (Platform.isAndroid) collector?.bridge.setApiService(v || resident);
     setState(() => localApi = v);
   }
 
@@ -4883,16 +4898,44 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
     return Directory(extDir).existsSync() ? extDir : installDir();
   }
 
+  String _escHtml(String v) => v.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+
+  File _writeExtHelper(({String id, String name, String? exe, String url}) target) {
+    final gecko = target.url.startsWith('about:');
+    final dir = _extFolderPath();
+    String block(String label, String value) =>
+        '<p><b>${_escHtml(label)}</b></p><div class="row"><code id="v${value.hashCode.abs()}">${_escHtml(value)}</code><button onclick="c(\'v${value.hashCode.abs()}\',this)">${_escHtml(tr('extCopyPath'))}</button></div>';
+    final steps = gecko
+        ? '<p>${_escHtml(tr('extGuideFirefox'))}</p>'
+        : '<p>${_escHtml(tr('extGuideStep2'))}</p><p>${_escHtml(tr('extGuideStep3'))}</p>';
+    final html = '<!doctype html><html><head><meta charset="utf-8"><title>Wolium</title><style>body{font:15px system-ui,sans-serif;max-width:640px;margin:40px auto;padding:0 16px;line-height:1.5}.row{display:flex;gap:8px;align-items:center}code{flex:1;padding:8px 10px;background:#80808022;border-radius:6px;word-break:break-all}button{padding:8px 12px}</style></head><body><h2>Wolium</h2>'
+        '${block(tr('extHelperAddress').replaceAll('{browser}', target.name), target.url)}$steps${block(tr('extHelperFolder'), dir)}<p>${_escHtml(tr('extGuideStep4'))}</p>'
+        '<script>function c(i,b){var t=document.getElementById(i).textContent;function ok(){b.textContent="OK"}if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(ok,function(){f(t,ok)})}else{f(t,ok)}}function f(t,ok){var a=document.createElement("textarea");a.value=t;document.body.appendChild(a);a.select();try{document.execCommand("copy");ok()}catch(e){}document.body.removeChild(a)}</script></body></html>';
+    final file = File('${Directory.systemTemp.path}${Platform.pathSeparator}wolium-extensions-setup.html');
+    file.writeAsStringSync(html);
+    return file;
+  }
+
   Future<bool> _openBrowserExtensionsTab(({String id, String name, String? exe, String url}) target) async {
     try {
+      final file = _writeExtHelper(target);
+      final uri = file.uri.toString();
       if ((Platform.isWindows || Platform.isLinux) && target.exe != null && File(target.exe!).existsSync()) {
-        final gecko = target.url.startsWith('about:');
-        await Process.start(target.exe!, gecko ? [target.url] : ['--new-tab', target.url], mode: ProcessStartMode.detached);
+        await Process.start(target.exe!, [uri], mode: ProcessStartMode.detached);
         return true;
       }
-      if (Platform.isMacOS && target.name.isNotEmpty) {
-        final res = await Process.run('open', ['-a', target.name, target.url]);
+      if (Platform.isMacOS) {
+        final res = target.name.isNotEmpty ? await Process.run('open', ['-a', target.name, file.path]) : await Process.run('open', [file.path]);
         if (res.exitCode == 0) return true;
+        return (await Process.run('open', [file.path])).exitCode == 0;
+      }
+      if (Platform.isWindows) {
+        final res = await Process.run('rundll32', ['url.dll,FileProtocolHandler', file.path]);
+        return res.exitCode == 0;
+      }
+      if (Platform.isLinux) {
+        final res = await Process.run('xdg-open', [file.path]);
+        return res.exitCode == 0;
       }
     } catch (_) {}
     return false;
@@ -5480,6 +5523,41 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
         const Divider(height: 28),
         limitsSection(),
         const Divider(height: 28),
+        if (Platform.isAndroid) ...[
+          ToggleRow(child: Row(children: [
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(tr('residentTitle'), style: const TextStyle(fontWeight: FontWeight.w700)),
+                Text(tr('residentHint'), style: const TextStyle(color: cMuted, fontSize: 12)),
+                if (aggressiveOem && !bgFree) Text(tr('residentOemWarn'), style: const TextStyle(color: cWarn, fontSize: 12)),
+              ]),
+            ),
+            TapSwitch(
+              value: resident,
+              onChanged: (v) {
+                buzz(0);
+                prefs.setFlag('resident', v);
+                collector?.bridge.setApiService(v || localApi);
+                setState(() => resident = v);
+              },
+            ),
+          ])),
+          if (resident) ...[
+            const SizedBox(height: 10),
+            ToggleRow(child: Row(children: [
+              Expanded(child: Text(tr('lowBatteryNotify'), style: const TextStyle(fontWeight: FontWeight.w600))),
+              TapSwitch(
+                value: lowBattery,
+                onChanged: (v) {
+                  buzz(0);
+                  prefs.setFlag('lowbattery', v);
+                  setState(() => lowBattery = v);
+                },
+              ),
+            ])),
+          ],
+          const Divider(height: 28),
+        ],
         ToggleRow(child: Row(children: [
           Expanded(child: Text(tr('localApi'), style: const TextStyle(fontWeight: FontWeight.w700))),
           TapSwitch(value: localApi, onChanged: toggleApi),

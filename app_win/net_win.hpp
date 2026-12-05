@@ -109,7 +109,7 @@ private:
       else {
         std::lock_guard<std::mutex> lock(mtx_);
         tw::ApiReply reply = tw::route_api(parsed.method, parsed.path, parsed.body, body_, data_, static_cast<long long>(std::time(nullptr)));
-        out = tw::http_response(reply.status, reply.body, reply.type);
+        out = tw::http_response(reply.status, reply.body, reply.type, parsed.origin);
       }
       send(s, out.data(), static_cast<int>(out.size()), 0);
       closesocket(s);

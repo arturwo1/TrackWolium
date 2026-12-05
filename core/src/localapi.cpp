@@ -54,12 +54,19 @@ ApiRequest parse_api_request_ex(const std::string& request, int port) {
   line >> method >> target >> version;
   if ((method != "GET" && method != "POST" && method != "OPTIONS") || target.empty() || target[0] != '/' || version.rfind("HTTP/1.", 0) != 0) return out;
   std::string host;
+  std::string origin;
   std::istringstream rest(head.substr(eol + 2));
   std::string h;
   while (std::getline(rest, h)) {
     if (!h.empty() && h.back() == '\r') h.pop_back();
     std::size_t colon = h.find(':');
     if (colon == std::string::npos) continue;
+    if (lower(h.substr(0, colon)) == "origin") {
+      origin = h.substr(colon + 1);
+      std::size_t a = origin.find_first_not_of(" \t");
+      origin = a == std::string::npos ? std::string() : origin.substr(a);
+      if (origin.size() > 128) origin.clear();
+    }
     if (lower(h.substr(0, colon)) == "host") {
       host = lower(h.substr(colon + 1));
       std::size_t a = host.find_first_not_of(" \t");
@@ -70,6 +77,7 @@ ApiRequest parse_api_request_ex(const std::string& request, int port) {
   if (host != "127.0.0.1" + p && host != "localhost" + p) return out;
   out.method = method;
   out.path = target;
+  out.origin = origin;
   if (hdr_end != std::string::npos) out.body = request.substr(hdr_end + 4);
   out.ok = true;
   return out;
@@ -82,12 +90,25 @@ bool parse_api_request(const std::string& request, int port, std::string& path) 
   return true;
 }
 
-std::string http_response(int status, const std::string& body, const std::string& type) {
+namespace {
+bool extension_origin(const std::string& origin) {
+  if (origin.rfind("chrome-extension://", 0) != 0 && origin.rfind("moz-extension://", 0) != 0) return false;
+  for (char c : origin) {
+    if (c == '\r' || c == '\n' || c == ' ') return false;
+  }
+  return true;
+}
+}
+
+std::string http_response(int status, const std::string& body, const std::string& type, const std::string& origin) {
   const char* text = status == 200 ? "OK" : (status == 204 ? "No Content" : (status == 404 ? "Not Found" : "Bad Request"));
   std::ostringstream o;
   o << "HTTP/1.1 " << status << ' ' << text << "\r\nContent-Type: " << type << "\r\nContent-Length: " << body.size()
-    << "\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type"
-    << "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+    << "\r\nVary: Origin";
+  if (extension_origin(origin)) {
+    o << "\r\nAccess-Control-Allow-Origin: " << origin << "\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type";
+  }
+  o << "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
     << body;
   return o.str();
 }

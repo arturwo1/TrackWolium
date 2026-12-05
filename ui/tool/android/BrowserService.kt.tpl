@@ -181,8 +181,8 @@ class BrowserService : AccessibilityService() {
     val browserId = browserMap[pkg] ?: return
 
     val evType = event.eventType
-    if (evType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && browserId == activeBrowser && activeDomain.isNotEmpty() && now - lastScanMs < 350L) {
-      flushActive(now, force = false)
+    if (evType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && now - lastScanMs < 350L) {
+      if (browserId == activeBrowser && activeDomain.isNotEmpty()) flushActive(now, force = false)
       return
     }
     lastScanMs = now

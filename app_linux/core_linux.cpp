@@ -271,6 +271,11 @@ int main(int argc, char** argv) {
       std::ifstream bi("/proc/sys/kernel/random/boot_id");
       std::getline(bi, boot_id);
 #endif
+      {
+        std::ifstream mf0(data + "/metrics", std::ios::binary);
+        std::string mt0((std::istreambuf_iterator<char>(mf0)), std::istreambuf_iterator<char>());
+        engine.set_metrics(tw::parse_metrics(mt0));
+      }
       if (!boot_id.empty()) {
         std::string prev_boot;
         std::ifstream pbi(data + "/boot_id");
@@ -343,6 +348,17 @@ int main(int argc, char** argv) {
         std::ifstream mf(data + "/metrics", std::ios::binary);
         std::string mt((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
         engine.set_metrics(tw::parse_metrics(mt));
+      }
+      {
+        std::string pn = data + "/phonenotice";
+        if (exists(pn)) {
+          std::ifstream pf(pn, std::ios::binary);
+          std::string pt((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+          pf.close();
+          std::remove(pn.c_str());
+          std::size_t nl = pt.find('\n');
+          if (!pt.empty() && pt.size() < 2048) desktop_notify(pt.substr(0, nl), nl == std::string::npos ? std::string() : pt.substr(nl + 1));
+        }
       }
       {
         std::ifstream af(data + "/afk", std::ios::binary);

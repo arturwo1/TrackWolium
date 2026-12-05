@@ -405,7 +405,7 @@ object P2pStore {
     val sysEvents = JSONArray()
     val dbFile = File(Sync.dir(ctx), "usage.db")
     if (dbFile.exists()) {
-      val db = SQLiteDatabase.openDatabase(dbFile.path, null, SQLiteDatabase.OPEN_READONLY)
+      val db = Sync.busy(SQLiteDatabase.openDatabase(dbFile.path, null, SQLiteDatabase.OPEN_READONLY))
       try {
         try {
           db.rawQuery("SELECT day, app, state, ms FROM usage", null).use { c ->

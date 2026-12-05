@@ -67,6 +67,7 @@ struct ApiRequest {
   std::string method;
   std::string path;
   std::string body;
+  std::string origin;
   bool ok = false;
 };
 
@@ -79,7 +80,7 @@ struct ApiReply {
 std::string current_json(const Report& report);
 bool parse_api_request(const std::string& request, int port, std::string& path);
 ApiRequest parse_api_request_ex(const std::string& request, int port);
-std::string http_response(int status, const std::string& body, const std::string& type = "application/json; charset=utf-8");
+std::string http_response(int status, const std::string& body, const std::string& type = "application/json; charset=utf-8", const std::string& origin = "");
 std::string day_string(long long epoch);
 ApiReply route_api(const std::string& target, const std::string& current, ApiData* data, long long now);
 ApiReply route_api(const std::string& method, const std::string& target, const std::string& req_body, const std::string& current, ApiData* data, long long now);

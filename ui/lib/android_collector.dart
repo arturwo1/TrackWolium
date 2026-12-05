@@ -106,7 +106,7 @@ CREATE TABLE IF NOT EXISTS presence(ts INTEGER NOT NULL, client_id TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS apps(app TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL DEFAULT '') WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS browser_usage(day TEXT NOT NULL, browser TEXT NOT NULL, domain TEXT NOT NULL, ms INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', PRIMARY KEY(day, browser, domain)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS browser_timeline(day TEXT NOT NULL, slot INTEGER NOT NULL, browser TEXT NOT NULL, domain TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', ms INTEGER NOT NULL, PRIMARY KEY(day, slot, browser, domain)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, host TEXT NOT NULL DEFAULT '', port INTEGER NOT NULL DEFAULT 9096, last_sync INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, host TEXT NOT NULL DEFAULT '', port INTEGER NOT NULL DEFAULT 9096, last_sync INTEGER NOT NULL DEFAULT 0, version TEXT NOT NULL DEFAULT '') WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS remote_usage(device TEXT NOT NULL, day TEXT NOT NULL, app TEXT NOT NULL, state INTEGER NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(device, day, app, state)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS remote_timeline(device TEXT NOT NULL, day TEXT NOT NULL, slot INTEGER NOT NULL, app TEXT NOT NULL, state INTEGER NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(device, day, slot, app, state)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS remote_apps(device TEXT NOT NULL, app TEXT NOT NULL, name TEXT NOT NULL, path TEXT NOT NULL DEFAULT '', PRIMARY KEY(device, app)) WITHOUT ROWID;
@@ -161,9 +161,12 @@ CREATE TABLE IF NOT EXISTS sysmon(ts INTEGER NOT NULL, kind TEXT NOT NULL, a INT
   try {
     final from = firstDay.millisecondsSinceEpoch ~/ 1000;
     final to = DateTime(lastDay.year, lastDay.month, lastDay.day + 1).millisecondsSinceEpoch ~/ 1000;
+    final noTime = MetricPrefs.has('notime');
     final put = db.prepare('INSERT OR REPLACE INTO sessions(app, start, stop, state) VALUES(?, ?, ?, 0)');
-    for (final s in sessions) {
-      put.execute([s.app, s.start, s.stop]);
+    if (!noTime) {
+      for (final s in sessions) {
+        put.execute([s.app, s.start, s.stop]);
+      }
     }
     put.dispose();
     final all = <SessionSpan>[];
@@ -184,19 +187,21 @@ CREATE TABLE IF NOT EXISTS sysmon(ts INTEGER NOT NULL, kind TEXT NOT NULL, a INT
       final bMs = dayNext.millisecondsSinceEpoch;
       final aSec = aMs ~/ 1000;
       final bSec = bMs ~/ 1000;
-      db.execute('DELETE FROM usage WHERE day = ?', [key]);
-      db.execute('DELETE FROM timeline WHERE day = ?', [key]);
-      db.execute("DELETE FROM app_stats WHERE day = ? AND kind = 'opens'", [key]);
-      db.execute("DELETE FROM slot_stats WHERE day = ? AND kind = 'opens'", [key]);
-      final totals = aggregateDay(all, day);
-      totals.usage.forEach((app, ms) => putUsage.execute([key, app, ms]));
-      totals.timeline.forEach((k, ms) {
-        final i = k.indexOf('\u0000');
-        putSlot.execute([key, int.parse(k.substring(0, i)), k.substring(i + 1), ms]);
-      });
+      if (!noTime) {
+        db.execute('DELETE FROM usage WHERE day = ?', [key]);
+        db.execute('DELETE FROM timeline WHERE day = ?', [key]);
+        db.execute("DELETE FROM app_stats WHERE day = ? AND kind = 'opens'", [key]);
+        db.execute("DELETE FROM slot_stats WHERE day = ? AND kind = 'opens'", [key]);
+        final totals = aggregateDay(all, day);
+        totals.usage.forEach((app, ms) => putUsage.execute([key, app, ms]));
+        totals.timeline.forEach((k, ms) {
+          final i = k.indexOf('\u0000');
+          putSlot.execute([key, int.parse(k.substring(0, i)), k.substring(i + 1), ms]);
+        });
+      }
       final opens = <String, int>{};
       final slotOpens = <String, int>{};
-      for (final s in all) {
+      for (final s in noTime ? const <SessionSpan>[] : all) {
         if (s.start >= aSec && s.start < bSec) {
           opens[s.app] = (opens[s.app] ?? 0) + 1;
           final sl = ((s.start - aSec) ~/ 300).clamp(0, 287);
@@ -204,8 +209,8 @@ CREATE TABLE IF NOT EXISTS sysmon(ts INTEGER NOT NULL, kind TEXT NOT NULL, a INT
           slotOpens[sk] = (slotOpens[sk] ?? 0) + 1;
         }
       }
-      if (!MetricPrefs.has('noopens')) opens.forEach((app, n) => putAppStat.execute([key, app, 'opens', n]));
-      if (!MetricPrefs.has('noopens')) slotOpens.forEach((sk, n) {
+      if (!noTime && !MetricPrefs.has('noopens')) opens.forEach((app, n) => putAppStat.execute([key, app, 'opens', n]));
+      if (!noTime && !MetricPrefs.has('noopens')) slotOpens.forEach((sk, n) {
         final i = sk.indexOf('\u0000');
         putSlotStat.execute([key, int.parse(sk.substring(0, i)), sk.substring(i + 1), 'opens', n]);
       });
@@ -298,6 +303,8 @@ class UsageBridge {
 
   Future<void> openAccessibility() async => _channel.invokeMethod('openAccessibility');
 
+  Future<bool> aggressiveVendor() async => (await _channel.invokeMethod<bool>('aggressiveVendor')) ?? false;
+
   Future<bool> backgroundUnrestricted() async => (await _channel.invokeMethod<bool>('backgroundUnrestricted')) ?? false;
 
   Future<void> requestBackgroundUnrestricted() async => _channel.invokeMethod('requestBackgroundUnrestricted');
@@ -360,6 +367,9 @@ Future<bool?> restoreBackup(UsageBridge bridge) async {
   db.execute('PRAGMA busy_timeout=3000;');
   try {
     db.execute(_schema);
+    try {
+      db.execute("ALTER TABLE devices ADD COLUMN version TEXT NOT NULL DEFAULT ''");
+    } catch (_) {}
     db.execute('ATTACH DATABASE ? AS b', [tmp.path]);
     db.execute('BEGIN');
     try {
@@ -400,6 +410,7 @@ class AndroidCollector {
     sync();
     _timer = Timer.periodic(const Duration(seconds: 30), (_) => sync());
     _quick = Timer.periodic(const Duration(seconds: 3), (_) async {
+      if (access.value) return;
       final ok = await bridge.hasAccess();
       final changed = ok != access.value;
       access.value = ok;
