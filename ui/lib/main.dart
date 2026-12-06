@@ -4729,8 +4729,6 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
     return true;
   }
 
-  String batteryText(BatteryItem it) => '~${formatPct(it.value)} ${tr(it.perHour ? 'batUnitHour' : 'batUnitDay')}';
-
   Widget batteryCard(Set<String> en) {
     if (!Platform.isAndroid && !hasLocalBattery()) return const SizedBox.shrink();
     final items = batteryImpact(
@@ -6303,6 +6301,8 @@ class _PeerSyncLineState extends State<PeerSyncLine> {
   }
 }
 
+
+String batteryText(BatteryItem it) => '~${formatPct(it.value)} ${tr(it.perHour ? 'batUnitHour' : 'batUnitDay')}';
 
 class _AutoScrollAnchorPainter extends CustomPainter {
   const _AutoScrollAnchorPainter(this.origin, this.vertical, this.horizontal);

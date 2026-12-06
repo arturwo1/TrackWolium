@@ -209,11 +209,13 @@ CREATE TABLE IF NOT EXISTS sysmon(ts INTEGER NOT NULL, kind TEXT NOT NULL, a INT
           slotOpens[sk] = (slotOpens[sk] ?? 0) + 1;
         }
       }
-      if (!noTime && !MetricPrefs.has('noopens')) opens.forEach((app, n) => putAppStat.execute([key, app, 'opens', n]));
-      if (!noTime && !MetricPrefs.has('noopens')) slotOpens.forEach((sk, n) {
-        final i = sk.indexOf('\u0000');
-        putSlotStat.execute([key, int.parse(sk.substring(0, i)), sk.substring(i + 1), 'opens', n]);
-      });
+      if (!noTime && !MetricPrefs.has('noopens')) {
+        opens.forEach((app, n) => putAppStat.execute([key, app, 'opens', n]));
+        slotOpens.forEach((sk, n) {
+          final i = sk.indexOf('\u0000');
+          putSlotStat.execute([key, int.parse(sk.substring(0, i)), sk.substring(i + 1), 'opens', n]);
+        });
+      }
       var dayEvents = 0;
       var unlocks = 0;
       final notifs = <String, int>{};
