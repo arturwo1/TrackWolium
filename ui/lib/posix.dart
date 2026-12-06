@@ -126,3 +126,19 @@ Future<void> openPath(String path, {bool select = false}) async {
     }
   } catch (_) {}
 }
+
+
+bool posixHasBattery() {
+  try {
+    if (Platform.isLinux) {
+      final dir = Directory('/sys/class/power_supply');
+      if (!dir.existsSync()) return false;
+      return dir.listSync().any((e) => e.uri.pathSegments.where((s) => s.isNotEmpty).last.startsWith('BAT'));
+    }
+    if (Platform.isMacOS) {
+      final out = Process.runSync('pmset', ['-g', 'batt']).stdout.toString();
+      return out.contains('InternalBattery') || out.contains('Battery');
+    }
+  } catch (_) {}
+  return true;
+}

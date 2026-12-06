@@ -2196,3 +2196,14 @@ class Hidden {
 
   static bool has(String app) => apps.value.containsKey(app);
 }
+
+
+bool? _hasBatteryCache;
+
+bool hasLocalBattery() {
+  final cached = _hasBatteryCache;
+  if (cached != null) return cached;
+  final v = Platform.isAndroid ? true : (Platform.isWindows ? winHasBattery() : posixHasBattery());
+  _hasBatteryCache = v;
+  return v;
+}

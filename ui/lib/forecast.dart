@@ -58,12 +58,9 @@ int metricCost(String id, {required int rows, int disks = defaultDiskCount}) {
 int baseCost(int rows) => rows * forecastDays * rowBaseBytes;
 
 String formatSize(int bytes, List<String> units) {
-  if (bytes <= 0) return '0 ${units[1]}';
+  if (bytes <= 0) return '0 ${units[0]}';
   const k = 1024;
-  if (bytes < k * k) {
-    if (bytes >= k * k ~/ 20) return '${(bytes / (k * k)).toStringAsFixed(1)} ${units[1]}';
-    return '${(bytes / k).ceil()} ${units[0]}';
-  }
+  if (bytes < k * k) return '${(bytes / k).ceil()} ${units[0]}';
   if (bytes < k * k * k) {
     final v = bytes / (k * k);
     return '${v < 10 ? v.toStringAsFixed(1) : v.round()} ${units[1]}';
@@ -71,3 +68,44 @@ String formatSize(int bytes, List<String> units) {
   final g = bytes / (k * k * k);
   return '${g < 10 ? g.toStringAsFixed(1) : g.round()} ${units[2]}';
 }
+
+
+typedef BatteryItem = ({String key, double value, bool perHour});
+
+List<BatteryItem> batteryImpact({
+  required bool android,
+  required bool resident,
+  required bool localApi,
+  required bool browser,
+  required bool discord,
+  required bool resources,
+  required bool lowAlert,
+  required List<int> peerIntervals,
+}) {
+  final out = <BatteryItem>[];
+  if (android) {
+    out.add((key: 'batBase', value: 0.15, perHour: false));
+    if (resident) out.add((key: 'batResident', value: 0.5, perHour: false));
+    if (localApi) out.add((key: 'batApi', value: 0.3, perHour: false));
+    if (browser) out.add((key: 'batBrowser', value: 0.5, perHour: true));
+    var sync = 0.0;
+    for (final m in peerIntervals) {
+      sync += 0.01 * 1440 / (m < 15 ? 15 : m);
+    }
+    if (peerIntervals.isNotEmpty) out.add((key: 'batSync', value: sync, perHour: false));
+    if (lowAlert) out.add((key: 'batLowAlert', value: 0, perHour: false));
+    return out;
+  }
+  out.add((key: 'batBase', value: 0.1, perHour: true));
+  if (resources) out.add((key: 'batResources', value: 0.1, perHour: true));
+  if (localApi) out.add((key: 'batApi', value: 0.02, perHour: true));
+  if (discord) out.add((key: 'batRpc', value: 0.05, perHour: true));
+  var sync = 0.0;
+  for (final m in peerIntervals) {
+    sync += 0.01 * 60 / (m < 15 ? 15 : m);
+  }
+  if (peerIntervals.isNotEmpty) out.add((key: 'batSync', value: sync, perHour: true));
+  return out;
+}
+
+String formatPct(double v) => v < 0.05 ? '0' : v.toStringAsFixed(1);

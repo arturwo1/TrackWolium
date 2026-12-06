@@ -1157,6 +1157,18 @@ void test_p2p_snapshot() {
   auto unauth = tw::handle_p2p_request(cfg, "POST", "/p2p/sync", "Bearer wrong", "192.168.1.50", "{}", 1000);
   CHECK(unauth.status == 401);
 
+  auto ev_unauth = tw::handle_p2p_request(cfg, "POST", "/p2p/event", "Bearer wrong", "192.168.1.50", "{\"type\":\"battery_low\",\"pct\":9}", 1000);
+  CHECK(ev_unauth.status == 401);
+  auto ev_bad = tw::handle_p2p_request(cfg, "POST", "/p2p/event", "Bearer tok123", "192.168.1.50", "nope", 1000);
+  CHECK(ev_bad.status == 400);
+  auto ev_ok = tw::handle_p2p_request(cfg, "POST", "/p2p/event", "Bearer tok123", "192.168.1.50", "{\"type\":\"battery_low\",\"pct\":9}", 1000);
+  CHECK(ev_ok.status == 200);
+  {
+    std::ifstream pn(cfg.data_dir + "/phonenotice", std::ios::binary);
+    std::string pt((std::istreambuf_iterator<char>(pn)), std::istreambuf_iterator<char>());
+    CHECK(pt.find('\n') != std::string::npos && pt.find("9%") != std::string::npos);
+  }
+
   CHECK(tw::p2p_authorized(cfg, "Bearer tok123"));
   CHECK(tw::p2p_authorized(cfg, "bearer tok123"));
   CHECK(!tw::p2p_authorized(cfg, "Bearer wrong"));

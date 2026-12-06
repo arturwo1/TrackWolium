@@ -18,6 +18,7 @@ final _openMapping = _k32?.lookupFunction<IntPtr Function(Uint32, Int32, Pointer
 final _mapView = _k32?.lookupFunction<Pointer<Void> Function(IntPtr, Uint32, Uint32, Uint32, IntPtr), Pointer<Void> Function(int, int, int, int, int)>('MapViewOfFile');
 final _unmapView = _k32?.lookupFunction<Int32 Function(Pointer<Void>), int Function(Pointer<Void>)>('UnmapViewOfFile');
 final _closeHandle = _k32?.lookupFunction<Int32 Function(IntPtr), int Function(int)>('CloseHandle');
+final _powerStatus = _k32?.lookupFunction<Int32 Function(Pointer<Uint8>), int Function(Pointer<Uint8>)>('GetSystemPowerStatus');
 final _tick = _k32?.lookupFunction<Uint64 Function(), int Function()>('GetTickCount64');
 final _openEvent = _k32?.lookupFunction<IntPtr Function(Uint32, Int32, Pointer<Utf16>), int Function(int, int, Pointer<Utf16>)>('OpenEventW');
 final _setEvent = _k32?.lookupFunction<Int32 Function(IntPtr), int Function(int)>('SetEvent');
@@ -327,5 +328,21 @@ String? openFileDialog({required String title, required String filter}) {
     calloc.free(file);
     calloc.free(filterP);
     calloc.free(titleP);
+  }
+}
+
+
+bool winHasBattery() {
+  final fn = _powerStatus;
+  if (fn == null) return true;
+  final buf = calloc<Uint8>(16);
+  try {
+    if (fn(buf) == 0) return true;
+    final ac = buf[0];
+    final flag = buf[1];
+    final pct = buf[2];
+    return flag != 255 && (flag & 128) == 0 && pct <= 100 && !(ac == 1 && flag == 0 && pct == 0);
+  } finally {
+    calloc.free(buf);
   }
 }

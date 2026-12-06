@@ -274,6 +274,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
   final FocusNode shellFocus = FocusNode();
   Offset? autoScrollOrigin;
   Offset? autoScrollCursor;
+  final ValueNotifier<Offset?> autoScrollPos = ValueNotifier<Offset?>(null);
   Timer? autoScrollTimer;
   bool autoScrollMoved = false;
   final ValueNotifier<double> _tabDragDx = ValueNotifier<double>(0.0);
@@ -4144,6 +4145,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
         autoScrollMoved = false;
       });
     }
+    autoScrollPos.value = null;
   }
 
   void _startAutoScroll(Offset origin) {
@@ -4153,6 +4155,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
       autoScrollCursor = origin;
       autoScrollMoved = false;
     });
+    autoScrollPos.value = origin;
     shellFocus.requestFocus();
     autoScrollTimer = Timer.periodic(const Duration(milliseconds: 16), (_) {
       if (!mounted || autoScrollOrigin == null || autoScrollCursor == null) return;
@@ -4168,6 +4171,17 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
         tableHScroll.jumpTo((tableHScroll.offset + dx).clamp(0.0, tableHScroll.position.maxScrollExtent));
       }
     });
+  }
+
+  MouseCursor _autoScrollCursorFor(Offset d) {
+    const dz = 14.0;
+    final x = d.dx.abs() > dz ? d.dx.sign.toInt() : 0;
+    final y = d.dy.abs() > dz ? d.dy.sign.toInt() : 0;
+    if (x == 0 && y == 0) return SystemMouseCursors.allScroll;
+    if (x == 0) return y < 0 ? SystemMouseCursors.resizeUp : SystemMouseCursors.resizeDown;
+    if (y == 0) return x < 0 ? SystemMouseCursors.resizeLeft : SystemMouseCursors.resizeRight;
+    if (y < 0) return x < 0 ? SystemMouseCursors.resizeUpLeft : SystemMouseCursors.resizeUpRight;
+    return x < 0 ? SystemMouseCursors.resizeDownLeft : SystemMouseCursors.resizeDownRight;
   }
 
   @override
@@ -4265,6 +4279,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
         onPointerMove: (e) {
           if (autoScrollOrigin == null) return;
           autoScrollCursor = e.localPosition;
+          autoScrollPos.value = e.localPosition;
           if ((e.localPosition - autoScrollOrigin!).distance > 14) autoScrollMoved = true;
         },
         onPointerUp: (_) {
@@ -4278,9 +4293,25 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver, TickerProvid
             shell,
             if (autoScrollOrigin != null)
               Positioned.fill(
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.allScroll,
-                  onHover: (e) => autoScrollCursor = e.localPosition,
+                child: ValueListenableBuilder<Offset?>(
+                  valueListenable: autoScrollPos,
+                  builder: (context, pos, _) {
+                    final origin = autoScrollOrigin;
+                    if (origin == null) return const SizedBox.shrink();
+                    final d = (pos ?? origin) - origin;
+                    final canV = vScroll.hasClients && vScroll.position.maxScrollExtent > 0;
+                    final canH = tableHScroll.hasClients && tableHScroll.position.maxScrollExtent > 0;
+                    return MouseRegion(
+                      cursor: _autoScrollCursorFor(d),
+                      onHover: (e) {
+                        autoScrollCursor = e.localPosition;
+                        autoScrollPos.value = e.localPosition;
+                      },
+                      child: IgnorePointer(
+                        child: CustomPaint(painter: _AutoScrollAnchorPainter(origin, canV, canH)),
+                      ),
+                    );
+                  },
                 ),
               ),
           ],
@@ -4692,10 +4723,46 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
 
   int lineCost(String id) => lineBytes[id] ?? _lineFallbackBytes[id] ?? 0;
 
+  bool lineShown((String, String, bool, bool) it) {
+    if (Platform.isAndroid ? !it.$4 : !it.$3) return false;
+    if (it.$1 == 'battery' && !hasLocalBattery() && !lineBytes.containsKey('battery')) return false;
+    return true;
+  }
+
+  String batteryText(BatteryItem it) => '~${formatPct(it.value)} ${tr(it.perHour ? 'batUnitHour' : 'batUnitDay')}';
+
+  Widget batteryCard(Set<String> en) {
+    if (!Platform.isAndroid && !hasLocalBattery()) return const SizedBox.shrink();
+    final items = batteryImpact(
+      android: Platform.isAndroid,
+      resident: resident,
+      localApi: localApi,
+      browser: Platform.isAndroid && browserAccess && !prefs.flag('nobrowser'),
+      discord: discord,
+      resources: const ['cpu', 'ram', 'peak', 'ior', 'iow'].any(en.contains),
+      lowAlert: resident && lowBattery,
+      peerIntervals: [for (final p in P2pSync.instance.peers.value) p.intervalMin],
+    );
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      const SizedBox(height: 10),
+      Text(tr('batteryImpactTitle'), style: const TextStyle(fontWeight: FontWeight.w700)),
+      for (final it in items)
+        Padding(
+          padding: const EdgeInsets.only(top: 3),
+          child: Row(children: [
+            Expanded(child: Text(tr(it.key), style: const TextStyle(fontSize: 13))),
+            Text(batteryText(it), style: const TextStyle(color: cMuted, fontSize: 13)),
+          ]),
+        ),
+      const SizedBox(height: 4),
+      Text(tr('batteryImpactNote'), style: const TextStyle(color: cMuted, fontSize: 12)),
+    ]);
+  }
+
   List<Widget> lineToggles(Set<String> en) {
     final out = <Widget>[];
     for (final it in _lineItems) {
-      if (Platform.isAndroid ? !it.$4 : !it.$3) continue;
+      if (!lineShown(it)) continue;
       final on = !en.contains(it.$2);
       out.add(const SizedBox(height: 6));
       out.add(ToggleRow(child: Row(children: [
@@ -4727,7 +4794,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
         String size(int b) => formatSize(b, sizeUnits());
         var lineTotal = 0;
         for (final it in _lineItems) {
-          if (Platform.isAndroid ? !it.$4 : !it.$3) continue;
+          if (!lineShown(it)) continue;
           if (!en.contains(it.$2)) lineTotal += lineCost(it.$1);
         }
         Widget row(String id) {
@@ -4788,6 +4855,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
               ])),
               for (final id in ids) row(id),
               ...lineToggles(en),
+              batteryCard(en),
               const SizedBox(height: 6),
               Align(alignment: Alignment.centerLeft, child: Text(f.measured ? tr('metricsMeasured') : tr('metricsEstimated'), style: const TextStyle(color: cMuted, fontSize: 12))),
             ],
@@ -6221,9 +6289,64 @@ class _PeerSyncLineState extends State<PeerSyncLine> {
             ),
           ),
         ]),
+        if (Platform.isAndroid || hasLocalBattery()) ...[
+          const SizedBox(height: 4),
+          Text(
+            '${tr('batSync')}: ${batteryText(batteryImpact(android: Platform.isAndroid, resident: false, localApi: false, browser: false, discord: false, resources: false, lowAlert: false, peerIntervals: [p.intervalMin]).last)}',
+            style: const TextStyle(color: cMuted, fontSize: 11),
+          ),
+        ],
         const SizedBox(height: 4),
         Text(tr('p2pIntervalWarn'), style: const TextStyle(color: cMuted, fontSize: 11)),
       ]),
     );
   }
+}
+
+
+class _AutoScrollAnchorPainter extends CustomPainter {
+  const _AutoScrollAnchorPainter(this.origin, this.vertical, this.horizontal);
+
+  final Offset origin;
+  final bool vertical;
+  final bool horizontal;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.drawCircle(origin, 15, Paint()..color = const Color(0x8C000000));
+    canvas.drawCircle(
+      origin,
+      15,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.5
+        ..color = const Color(0xCCFFFFFF),
+    );
+    canvas.drawCircle(origin, 2.2, Paint()..color = const Color(0xF2FFFFFF));
+    final arrow = Paint()..color = const Color(0xF2FFFFFF);
+    void tri(Offset dir) {
+      final c = origin + dir * 9.5;
+      final p = Offset(-dir.dy, dir.dx);
+      canvas.drawPath(
+        Path()
+          ..moveTo(c.dx + dir.dx * 3, c.dy + dir.dy * 3)
+          ..lineTo(c.dx - dir.dx * 2 + p.dx * 3.2, c.dy - dir.dy * 2 + p.dy * 3.2)
+          ..lineTo(c.dx - dir.dx * 2 - p.dx * 3.2, c.dy - dir.dy * 2 - p.dy * 3.2)
+          ..close(),
+        arrow,
+      );
+    }
+
+    if (vertical) {
+      tri(const Offset(0, -1));
+      tri(const Offset(0, 1));
+    }
+    if (horizontal) {
+      tri(const Offset(-1, 0));
+      tri(const Offset(1, 0));
+    }
+  }
+
+  @override
+  bool shouldRepaint(_AutoScrollAnchorPainter old) => old.origin != origin || old.vertical != vertical || old.horizontal != horizontal;
 }

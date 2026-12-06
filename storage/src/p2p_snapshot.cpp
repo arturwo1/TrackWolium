@@ -1370,6 +1370,32 @@ P2pReply handle_p2p_request(const P2pConfig& cfg,
     return {200, "{\"status\":\"disabled\"}"};
   }
 
+  if (method == "POST" && path == "/p2p/event") {
+    Peer matched;
+    if (!match_peer(cfg, auth_header, &matched)) return {401, "{\"error\":\"unauthorized\"}"};
+    JVal body;
+    if (req_body.empty() || req_body.size() > 4096 || !JParser(req_body).parse(body) || body.kind != JVal::Obj) {
+      return {400, "{\"error\":\"bad_request\"}"};
+    }
+    const JVal* type = body.get("type");
+    if (type && type->kind == JVal::Str && type->s == "battery_low") {
+      auto clean = [](std::string v) {
+        std::string out;
+        for (char c : v) out += (c == '\r' || c == '\n') ? ' ' : c;
+        return trim(out.size() > 160 ? out.substr(0, 160) : out);
+      };
+      const JVal* pct = body.get("pct");
+      long long level = pct && pct->kind == JVal::Num ? pct->n : -1;
+      const JVal* t = body.get("title");
+      const JVal* x = body.get("text");
+      std::string name = trim(matched.name).empty() ? std::string("Device") : trim(matched.name);
+      std::string title = t && t->kind == JVal::Str && !clean(t->s).empty() ? clean(t->s) : name;
+      std::string text = x && x->kind == JVal::Str && !clean(x->s).empty() ? clean(x->s) : (level >= 0 && level <= 100 ? std::to_string(level) + "%" : std::string("Low battery"));
+      write_file_str(cfg.data_dir + "/phonenotice", title + "\n" + text);
+    }
+    return {200, "{\"ok\":true}"};
+  }
+
   return {404, "{\"error\":\"not_found\"}"};
 }
 

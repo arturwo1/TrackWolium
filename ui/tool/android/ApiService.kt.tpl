@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.database.sqlite.SQLiteDatabase
 import android.os.Build
+import org.json.JSONObject
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import java.io.File
@@ -169,7 +170,9 @@ class ApiService : Service() {
     try {
       worker.execute {
         try {
-          Sync.sendPeerEvent(applicationContext, "{\"type\":\"battery_low\",\"pct\":$pct}")
+          val title = Sync.text(applicationContext, "phoneLowTitle").replace("{name}", Build.MODEL)
+          val text = if (pct >= 0) Sync.text(applicationContext, "phoneLowBody").replace("{pct}", pct.toString()) else Sync.text(applicationContext, "phoneLowBodyNoPct")
+          Sync.sendPeerEvent(applicationContext, JSONObject().put("type", "battery_low").put("pct", pct).put("title", title).put("text", text).toString())
         } catch (ex: Exception) {
         }
       }
